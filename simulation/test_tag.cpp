@@ -359,13 +359,45 @@ static void testRadar() {
     snprintf(d, sizeof d, "presence %d, breathing %d (fusion max 40 < 75)", countEv(TEV_PRESENCE_ON), countEv(TEV_BREATHING_ON));
     check(countEv(TEV_BREATHING_ON) == 0, "RAD  fan / machine at 1 m -> no breathing rhythm", d);
   }
-  // Person leaves -> presence off
+  // Person vanishes (no radar evidence): a confirmed presence is held for
+  // RADAR_HOLD_MS, because a very still person can fade to ambient for minutes
   {
     g_ev.clear(); RadarSim s(304); RadarRun r; r.det.setEventHandler(onTagEvent);
-    r.run(80, [&](double t, RadarFrame &f) { if (t < 50) breathingPerson(s, f, t, 120, 16, 6, 1.5); else { emptyGates(s, f); f.target = RADAR_NONE; } });
+    r.run(240, [&](double t, RadarFrame &f) { if (t < 50) breathingPerson(s, f, t, 120, 16, 6, 1.5); else { emptyGates(s, f); f.target = RADAR_NONE; } });
+    const TagEvent *off = firstEv(TEV_PRESENCE_OFF), *boff = firstEv(TEV_BREATHING_OFF);
+    snprintf(d, sizeof d, "breathing off at %.0f s, presence off at %.0f s (evidence ended at 50 s, hold %.0f s)",
+             boff ? boff->timeMs / 1000.0 : -1.0, off ? off->timeMs / 1000.0 : -1.0, RADAR_HOLD_MS / 1000.0);
+    check(off && off->timeMs >= 49500 + RADAR_HOLD_MS && off->timeMs <= 50000 + RADAR_HOLD_MS + 1500 && boff && boff->timeMs < 75000,
+          "RAD  evidence stops -> breathing ends, presence held 2 min", d);
+  }
+  // Person gets up and walks out of the range -> presence ends quickly
+  {
+    g_ev.clear(); RadarSim s(305); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(90, [&](double t, RadarFrame &f) {
+      if (t < 40) { breathingPerson(s, f, t, 150, 15, 6, 1.5); return; }
+      emptyGates(s, f);
+      const double cm = 150 + 100 * (t - 40);                  // walks away at 1 m/s
+      if (cm < 300) { const int g = (int)(cm / 75); f.gateMoving[g] = 80; f.target = RADAR_MOVING; f.movingCm = (uint16_t)cm; f.movingEnergy = 80; }
+      else f.target = RADAR_NONE;
+    });
     const TagEvent *off = firstEv(TEV_PRESENCE_OFF);
-    snprintf(d, sizeof d, "presence off at %.1f s (left at 50 s), breathing off %d", off ? off->timeMs / 1000.0 : -1.0, countEv(TEV_BREATHING_OFF));
-    check(off && off->timeMs >= 54000 && off->timeMs <= 56500 && countEv(TEV_BREATHING_OFF) == 1, "RAD  person leaves -> presence and breathing end", d);
+    snprintf(d, sizeof d, "presence off at %.1f s (left the range at ~41.5 s)", off ? off->timeMs / 1000.0 : -1.0);
+    check(off && off->timeMs < 50000, "RAD  person walks out of the range -> presence ends within ~8 s", d);
+  }
+  // Chip reports no target although the stationary gate energy is above its
+  // threshold ("motion-first" latching: a victim already still at power-up)
+  {
+    g_ev.clear(); RadarSim s(306); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(60, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 200, 14, 6, 1.5); f.target = RADAR_NONE; f.stillCm = 0; });
+    const TagEvent *p = firstEv(TEV_PRESENCE_ON);
+    snprintf(d, sizeof d, "presence %s at %.2f m from the gate energies", p ? "confirmed" : "NOT confirmed", p ? p->value1 : 0.0);
+    check(p != nullptr, "RAD  motionless victim the chip never latched -> found from gate energies", d);
+  }
+  // Empty scene with gate energy just under the radar's thresholds -> nothing
+  {
+    g_ev.clear(); RadarSim s(307); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(300, [&](double, RadarFrame &f) { emptyGates(s, f); f.gateStill[2] = clampE(34 + s.white(3)); f.gateStill[3] = clampE(32 + s.white(3)); f.target = RADAR_NONE; });
+    check(countEv(TEV_PRESENCE_ON) == 0, "RAD  clutter below the radar's gate thresholds -> no presence", countEv(TEV_PRESENCE_ON) ? "presence" : "nothing");
   }
 }
 
@@ -642,6 +674,18 @@ static void testFusion() {
     r.run(60, [](double t, FusionInputs &in) { const double p = fmod(t, 6); in.imuRotating = p < 0.6; in.imuGyroDps = p < 0.6 ? 15 : 0; });
     FusionStatus a = r.st();
     check(a.state == TAG_ARMED && a.placements == 0, "FUS  victim body movement (0.6 s, 15 deg/s) does not disarm", a.state == TAG_ARMED ? "stays ARMED" : "disarmed");
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.radarPresence = true; r.in.radarBreathing = true; r.in.imuVibration = true;
+    r.run(10);
+    FusionStatus a = r.st();
+    r.in.imuVibration = false;
+    r.run(1);
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "while vibrating LPI %u (suppressed %d), after LPI %u", a.lpi, a.radarSuppressed, b.lpi);
+    check(a.lpi == 0 && a.radarSuppressed && b.lpi == 55, "FUS  radar not counted while the tag vibrates", d);
   }
   {
     g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);

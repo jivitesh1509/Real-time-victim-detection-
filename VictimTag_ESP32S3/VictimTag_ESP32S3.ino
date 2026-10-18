@@ -72,7 +72,8 @@ static const uint32_t RADAR_CONFIRM_MS       = 10000UL;  // presence must persis
 static const float    RADAR_MIN_DUTY         = 0.80f;    // ... in at least 80 % of that time
 static const float    RADAR_WALK_CM          = 120.0f;   // distance change that marks a walking person
 static const float    RADAR_DIST_TAU_MS      = 1500.0f;  // smoothing of the target distance
-static const uint32_t RADAR_LOST_MS          = 5000UL;   // absence that ends a presence
+static const uint32_t RADAR_LOST_MS          = 5000UL;   // absence that ends an unconfirmed target
+static const uint32_t RADAR_HOLD_MS          = 120000UL; // a confirmed, still person may fade for minutes
 static const uint32_t RADAR_MIN_TRACK_FRAMES = 10;       // shorter blips are radar noise
 static const uint32_t RADAR_TIMEOUT_MS       = 2000UL;   // no report frame -> radar fault
 static const uint32_t RADAR_RETRY_MS         = 3000UL;   // re-configuration interval
@@ -1858,6 +1859,11 @@ class RadarDetector {
 public:
   void setEventHandler(TagEventHandler handler) { handler_ = handler; }
 
+  // The radar's own stationary thresholds per gate (read from the module).
+  void setStillThresholds(const uint8_t *th) {
+    for (uint8_t i = 0; i < RADAR_GATES; i++) stillThreshold_[i] = th[i];
+  }
+
   // Forgets every target (sensor fault or reconfiguration).
   void reset(uint32_t now) {
     if (presence_) endPresence(now);
@@ -1879,9 +1885,20 @@ public:
     advanceSlots(now);
 
     uint16_t stillCm = 0, movingCm = 0;
-    const bool still  = (f.target & RADAR_STATIONARY) && stationaryDistance(f, stillCm) && stillCm <= RADAR_RANGE_CM;
+    bool still = (f.target & RADAR_STATIONARY) && stationaryDistance(f, stillCm) && stillCm <= RADAR_RANGE_CM;
+    // The chip may not report a motionless person it never saw move (a victim
+    // already present at power-up). Its per-gate stationary energies above
+    // its own thresholds are therefore checked here as well.
+    if (!still && f.engineering) still = stillFromGates(f, stillCm);
     const bool moving = (f.target & RADAR_MOVING) && movingDistance(f, movingCm) && movingCm <= RADAR_RANGE_CM;
     inRange_ = moving || still;
+    if (presence_) {
+      // A moving target more than a gate away from where the person was
+      // confirmed: they are getting up and leaving (or someone else walks
+      // by), so a later loss of evidence is not bridged by the long hold.
+      if (moving && fabsf((float)movingCm - presenceCm_) > RADAR_GATE_CM) leaving_ = true;
+      else if (still && fabsf((float)stillCm - presenceCm_) <= RADAR_GATE_CM) leaving_ = false;
+    }
     if (inRange_) {
       const float d = still ? (float)stillCm : (float)movingCm;
       markSlot();
@@ -1896,13 +1913,16 @@ public:
   void tick(uint32_t now) {
     advanceSlots(now);
     if (tracking_) {
-      if (Elapsed::ms(now, lastSeenMs_) > RADAR_LOST_MS) {
+      const uint32_t lostAfter = (presence_ && !leaving_) ? RADAR_HOLD_MS : RADAR_LOST_MS;
+      if (Elapsed::ms(now, lastSeenMs_) > lostAfter) {
         endTrack(now);
       } else if (!presence_ && Elapsed::ms(now, trackStartMs_) >= RADAR_CONFIRM_MS) {
         const float duty = slotDuty();
         if (duty >= RADAR_MIN_DUTY) {
           presence_ = true;
           presenceStartMs_ = now;
+          presenceCm_ = distEma_;
+          leaving_ = false;
           presences_++;
           emit(TEV_PRESENCE_ON, TR_NONE, now, frame_.target & RADAR_BOTH, distEma_ / 100.0f,
                Elapsed::ms(now, trackStartMs_) / 1000.0f);
@@ -1977,6 +1997,15 @@ private:
     return true;
   }
 
+  bool stillFromGates(const RadarFrame &f, uint16_t &cm) const {
+    const uint8_t best = strongestStillGate(f);
+    if (best == 0xFF || best > RADAR_LAST_GATE) return false;      // nothing, or strongest beyond the range
+    const uint8_t th = stillThreshold_[best] > RADAR_MIN_GATE_ENERGY ? stillThreshold_[best] : RADAR_MIN_GATE_ENERGY;
+    if (f.gateStill[best] <= th) return false;
+    cm = (uint16_t)(best * RADAR_GATE_CM + RADAR_GATE_CM / 2);
+    return true;
+  }
+
   static bool movingDistance(const RadarFrame &f, uint16_t &cm) {
     cm = f.movingCm != 0 ? f.movingCm : f.detectCm;
     return true;
@@ -1988,6 +2017,7 @@ private:
   // near-continuous detection.
   void startTrack(float d, uint32_t now) {
     tracking_ = true;
+    leaving_ = false;
     trackStartMs_ = now;
     lastSeenMs_ = now;
     distEma_ = d;
@@ -2013,6 +2043,7 @@ private:
       startTrack(distEma_, now);       // follow it again from where it is now
     } else {
       distMin_ = distMax_ = distEma_;  // keep the confirmed presence, re-centre
+      leaving_ = true;                 // if it disappears now, it walked away: no long hold
     }
   }
 
@@ -2251,9 +2282,10 @@ private:
   RadarFrame frame_ = {};
   bool     frameSeen_ = false, inRange_ = false;
   uint32_t lastFrameMs_ = 0, lastSeenMs_ = 0;
-  bool     tracking_ = false, presence_ = false;
+  bool     tracking_ = false, presence_ = false, leaving_ = false;
+  uint8_t  stillThreshold_[RADAR_GATES] = {0, 0, 40, 40, 30, 30, 20, 20, 20};   // factory defaults
   uint32_t trackStartMs_ = 0, presenceStartMs_ = 0, trackFrames_ = 0;
-  float    distEma_ = 0.0f, distMin_ = 0.0f, distMax_ = 0.0f;
+  float    distEma_ = 0.0f, distMin_ = 0.0f, distMax_ = 0.0f, presenceCm_ = 0.0f;
   uint8_t  slots_[RADAR_SLOTS] = {};
   uint16_t slotCount_ = 0;
   uint32_t slotAbs_ = 0;
@@ -2617,7 +2649,7 @@ struct FusionStatus {
   uint8_t  lpi, maxLpi, components;  // components = LPI_BIT_* mask
   uint8_t  presencePts, breathingPts, co2Pts, imuPts;
   bool     alert;
-  bool     co2Suppressed, imuStale, co2Waiting;
+  bool     co2Suppressed, imuStale, co2Waiting, radarSuppressed;
   uint32_t alerts, placements, alertSinceMs;
   bool     shiftAlert, collapseAlert;
 };
@@ -2657,6 +2689,7 @@ public:
     st.co2Suppressed = co2Suppressed_;
     st.imuStale = imuStale_;
     st.co2Waiting = co2Waiting_;
+    st.radarSuppressed = radarSuppressed_;
     st.alerts = alerts_;
     st.placements = placements_;
     st.alertSinceMs = alertSinceMs_;
@@ -2730,13 +2763,17 @@ private:
     presencePts_ = breathingPts_ = co2Pts_ = imuPts_ = 0;
     co2Suppressed_ = false;
     co2Waiting_ = false;
+    radarSuppressed_ = false;
     if (!in.imuMovement) imuStale_ = false;
     if (state_ != TAG_ARMED) {
       lpi_ = 0;
       components_ = 0;
       return;
     }
-    if (in.radarValid && in.radarPresence) {
+    // A vibrating tag saturates every radar gate, so radar evidence is not
+    // counted while the IMU reports vibration.
+    radarSuppressed_ = in.radarValid && in.radarPresence && in.imuVibration;
+    if (in.radarValid && in.radarPresence && !radarSuppressed_) {
       presencePts_ = LPI_RADAR_PRESENCE;
       if (in.radarBreathing) breathingPts_ = LPI_RADAR_BREATHING;
     }
@@ -2816,6 +2853,7 @@ private:
   uint8_t  lpi_ = 0, maxLpi_ = 0, components_ = 0;
   uint8_t  presencePts_ = 0, breathingPts_ = 0, co2Pts_ = 0, imuPts_ = 0;
   bool     co2Suppressed_ = false, co2Reported_ = false, imuStale_ = false, co2Waiting_ = false;
+  bool     radarSuppressed_ = false;
   uint32_t reportedRiseMs_ = 0;
   bool     alert_ = false;
   uint32_t aboveSinceMs_ = 0, belowSinceMs_ = 0, alertSinceMs_ = 0;
@@ -3893,6 +3931,7 @@ static bool radarConfigure(uint32_t now) {
       g_radarHealth.stillSens[i]  = ack.data[13 + i];
     }
     g_radarHealth.unmannedS = (uint16_t)(ack.data[22] | (ack.data[23] << 8));
+    g_radar.setStillThresholds(g_radarHealth.stillSens);
     needGates = g_radarHealth.maxMovingGate != RADAR_MAX_GATE || g_radarHealth.maxStillGate != RADAR_MAX_GATE ||
                 g_radarHealth.unmannedS != RADAR_UNMANNED_S;
   }
@@ -4560,7 +4599,7 @@ static void printTagEvent(const TagEvent &ev) {
       }
       break;
     case TEV_BREATHING_ON:
-      Serial.printf("[RADAR] BREATHING RHYTHM: %.1f breaths/min at gate %lu (%.2f-%.2f m), quality %.2f -> LPI +%u\n",
+      Serial.printf("[RADAR] BREATHING RHYTHM (experimental): %.1f /min at gate %lu (~%.2f-%.2f m), quality %.2f -> LPI +%u\n",
                     ev.value1, (unsigned long)ev.count, ev.count * RADAR_GATE_CM / 100.0f,
                     (ev.count + 1) * RADAR_GATE_CM / 100.0f, ev.value2, (unsigned)LPI_RADAR_BREATHING);
       break;
@@ -4704,14 +4743,15 @@ static void printReport(uint32_t now) {
   // Radar presence
   Serial.printf("  Radar presence  : +%-2u ", (unsigned)fs.presencePts);
   if (!radarOk) Serial.println("radar not responding");
+  else if (fs.radarSuppressed) Serial.println("ignored while the tag vibrates (vibration fills every radar gate)");
   else if (r.presence) Serial.printf("%s target at %.2f m for %.0f s\n", radarTargetText(r.target), r.trackDistM,
                                      r.presenceSeconds);
   else if (r.tracking) Serial.printf("target at %.2f m, confirming (%.0f / %.0f s, %.0f %% seen)\n", r.trackDistM,
                                      r.trackSeconds, RADAR_CONFIRM_MS / 1000.0f, r.duty * 100.0f);
   else Serial.printf("no target within %.1f m\n", RADAR_RANGE_CM / 100.0f);
   // Breathing
-  Serial.printf("  Radar breathing : +%-2u ", (unsigned)fs.breathingPts);
-  if (r.breathing) Serial.printf("rhythm %.1f breaths/min (quality %.2f)\n", r.breathBpm, r.breathQuality);
+  Serial.printf("  Radar breathing : +%-2u ", (unsigned)fs.breathingPts);   // experimental
+  if (r.breathing) Serial.printf("rhythm %.1f /min (quality %.2f, experimental)\n", r.breathBpm, r.breathQuality);
   else if (r.presence && !r.engineering) Serial.println("unavailable (radar engineering mode off)");
   else if (r.presence) Serial.printf("searching for a rhythm (quality %.2f, needs %.2f)\n", r.breathQuality, BREATH_MIN_CORR);
   else Serial.println("needs a confirmed radar presence");
