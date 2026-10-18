@@ -1,0 +1,620 @@
+// Software-in-the-loop tests of the victim tag engines (VictimTag_ESP32S3 v1.0):
+// LD2410C frame parser, radar presence / passer-by / breathing detector, SCD40
+// CO2 accumulation detector and the Fusion Core. The engines are extracted
+// verbatim from the firmware by run_tests.sh.
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <functional>
+#include <random>
+#include <vector>
+
+#include "tag_engine.inc"
+
+static int g_pass = 0, g_fail = 0;
+static void check(bool ok, const char *name, const char *detail) {
+  printf("%-66s %s | %s\n", name, ok ? "PASS" : "FAIL", detail);
+  if (ok) g_pass++; else g_fail++;
+}
+
+static std::vector<TagEvent> g_ev;
+static void onTagEvent(const TagEvent &e) { g_ev.push_back(e); }
+static int countEv(TagEventType t, TagReason r = (TagReason)255) {
+  int n = 0;
+  for (const TagEvent &e : g_ev) if (e.type == t && (r == (TagReason)255 || e.reason == r)) n++;
+  return n;
+}
+static const TagEvent *firstEv(TagEventType t) {
+  for (const TagEvent &e : g_ev) if (e.type == t) return &e;
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// LD2410C frame encoding (protocol as implemented by the radar)
+// ---------------------------------------------------------------------------
+static void put16(std::vector<uint8_t> &v, uint16_t x) { v.push_back(x & 0xFF); v.push_back(x >> 8); }
+
+static std::vector<uint8_t> encodeReport(const RadarFrame &f, bool engineering, bool extra = true) {
+  std::vector<uint8_t> p;
+  p.push_back(engineering ? 0x01 : 0x02);
+  p.push_back(0xAA);
+  p.push_back(f.target);
+  put16(p, f.movingCm); p.push_back(f.movingEnergy);
+  put16(p, f.stillCm);  p.push_back(f.stillEnergy);
+  put16(p, f.detectCm);
+  if (engineering) {
+    p.push_back(8); p.push_back(8);
+    for (int i = 0; i < 9; i++) p.push_back(f.gateMoving[i]);
+    for (int i = 0; i < 9; i++) p.push_back(f.gateStill[i]);
+    if (extra) { p.push_back(0x5A); p.push_back(0x00); }   // light sensor, OUT pin (newer firmware)
+  }
+  p.push_back(0x55); p.push_back(0x00);
+  std::vector<uint8_t> out = {0xF4, 0xF3, 0xF2, 0xF1};
+  put16(out, (uint16_t)p.size());
+  out.insert(out.end(), p.begin(), p.end());
+  out.insert(out.end(), {0xF8, 0xF7, 0xF6, 0xF5});
+  return out;
+}
+
+static std::vector<uint8_t> encodeAck(uint16_t cmd, uint16_t status, const std::vector<uint8_t> &data) {
+  std::vector<uint8_t> p;
+  put16(p, cmd | 0x0100);
+  put16(p, status);
+  p.insert(p.end(), data.begin(), data.end());
+  std::vector<uint8_t> out = {0xFD, 0xFC, 0xFB, 0xFA};
+  put16(out, (uint16_t)p.size());
+  out.insert(out.end(), p.begin(), p.end());
+  out.insert(out.end(), {0x04, 0x03, 0x02, 0x01});
+  return out;
+}
+
+static void testParser() {
+  printf("\n=== LD2410C parser ===\n");
+  std::mt19937 rng(7);
+  RadarFrame f = {};
+  f.target = RADAR_BOTH; f.movingCm = 123; f.movingEnergy = 45; f.stillCm = 256; f.stillEnergy = 67; f.detectCm = 260;
+  for (int i = 0; i < 9; i++) { f.gateMoving[i] = (uint8_t)(10 + i); f.gateStill[i] = (uint8_t)(0xF4 - i); }  // header-like bytes
+  std::vector<uint8_t> eng = encodeReport(f, true);
+  {
+    Ld2410Parser p; int frames = 0; RadarFrame got = {};
+    for (uint8_t b : eng) if (p.push(b) == Ld2410Parser::LD_FRAME) { frames++; got = p.frame(); }
+    bool ok = frames == 1 && got.engineering && got.target == RADAR_BOTH && got.movingCm == 123 && got.movingEnergy == 45 &&
+              got.stillCm == 256 && got.stillEnergy == 67 && got.maxMovingGate == 8 && got.maxStillGate == 8 &&
+              got.gateMoving[8] == 18 && got.gateStill[0] == 0xF4 && got.gateStill[8] == 0xEC;
+    char d[160]; snprintf(d, sizeof d, "len %u, frames %d, gates 0..8 decoded (incl. 0xF4.. values)", (unsigned)eng.size(), frames);
+    check(ok, "PAR  engineering frame (35-byte payload) decoded", d);
+  }
+  {
+    Ld2410Parser p; int frames = 0; RadarFrame got = {};
+    for (uint8_t b : encodeReport(f, true, false)) if (p.push(b) == Ld2410Parser::LD_FRAME) { frames++; got = p.frame(); }
+    check(frames == 1 && got.engineering && got.gateStill[8] == 0xEC, "PAR  engineering frame without the 2 extra bytes", "older firmware layout");
+  }
+  {
+    Ld2410Parser p; int frames = 0; RadarFrame got = {};
+    for (uint8_t b : encodeReport(f, false)) if (p.push(b) == Ld2410Parser::LD_FRAME) { frames++; got = p.frame(); }
+    check(frames == 1 && !got.engineering && got.stillCm == 256, "PAR  basic frame decoded", "13-byte payload");
+  }
+  {
+    // FW 2.44+: target state 0x04-0x06 = auto-threshold status, not a target
+    int wrong = 0;
+    for (uint8_t st = 4; st <= 6; st++) {
+      RadarFrame g = f; g.target = st;
+      Ld2410Parser p; RadarFrame got = {};
+      for (uint8_t b : encodeReport(g, true)) if (p.push(b) == Ld2410Parser::LD_FRAME) got = p.frame();
+      if (got.target != RADAR_NONE) wrong++;
+    }
+    check(wrong == 0, "PAR  target state 4-6 (auto-threshold status) is not a target", wrong ? "misread" : "ignored");
+  }
+  {
+    // garbage, split chunks, a corrupted frame, then good frames
+    std::vector<uint8_t> stream;
+    for (int i = 0; i < 37; i++) stream.push_back((uint8_t)rng());
+    std::vector<uint8_t> bad = eng; bad[bad.size() - 2] ^= 0xFF;           // corrupt the tail
+    stream.insert(stream.end(), bad.begin(), bad.end());
+    for (int k = 0; k < 5; k++) stream.insert(stream.end(), eng.begin(), eng.end());
+    std::vector<uint8_t> bad2 = eng; bad2[4] = 0xFF; bad2[5] = 0x7F;         // absurd length
+    stream.insert(stream.end(), bad2.begin(), bad2.end());
+    stream.insert(stream.end(), eng.begin(), eng.end());
+    Ld2410Parser p; int frames = 0;
+    for (uint8_t b : stream) if (p.push(b) == Ld2410Parser::LD_FRAME) frames++;
+    char d[96]; snprintf(d, sizeof d, "good frames %d of 6, errors %u", frames, (unsigned)p.errors());
+    check(frames == 6 && p.errors() >= 2, "PAR  resync after garbage, bad tail and bad length", d);
+  }
+  {
+    std::vector<uint8_t> params = {0xAA, 8, 4, 4, 50, 50, 40, 30, 20, 15, 15, 15, 15, 0, 0, 40, 40, 30, 30, 20, 20, 20, 1, 0};
+    std::vector<uint8_t> stream = encodeAck(0x0061, 0, params);
+    std::vector<uint8_t> fw = encodeAck(0x00A0, 0, {0x00, 0x01, 0x04, 0x02, 0x11, 0x25, 0x02, 0x23});
+    stream.insert(stream.end(), eng.begin(), eng.end());
+    stream.insert(stream.end(), fw.begin(), fw.end());
+    Ld2410Parser p; int acks = 0, frames = 0; RadarAck a1 = {}, a2 = {};
+    for (uint8_t b : stream) {
+      const Ld2410Parser::Result r = p.push(b);
+      if (r == Ld2410Parser::LD_ACK) { if (acks == 0) a1 = p.ack(); else a2 = p.ack(); acks++; }
+      if (r == Ld2410Parser::LD_FRAME) frames++;
+    }
+    bool ok = acks == 2 && frames == 1 && a1.command == 0x0061 && a1.status == 0 && a1.length == 24 && a1.data[0] == 0xAA &&
+              a1.data[2] == 4 && a1.data[22] == 1 && a2.command == 0x00A0 && a2.data[3] == 0x02 && a2.data[2] == 0x04;
+    check(ok, "PAR  ACKs (read parameters, firmware) between report frames", "command, status, payload");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Radar scene simulation (10 Hz frames through the parser)
+// ---------------------------------------------------------------------------
+struct RadarSim {
+  std::mt19937 rng;
+  std::normal_distribution<double> n01{0.0, 1.0};
+  double ar = 0.0;            // coloured noise state
+  explicit RadarSim(unsigned seed) : rng(seed) {}
+  double noise(double sigma, double rho = 0.8) { ar = rho * ar + sqrt(1 - rho * rho) * n01(rng); return sigma * ar; }
+  double white(double s) { return s * n01(rng); }
+};
+
+static uint8_t clampE(double e) { return (uint8_t)(e < 0 ? 0 : (e > 100 ? 100 : e + 0.5)); }
+
+struct RadarRun {
+  RadarDetector det;
+  Ld2410Parser parser;
+  uint32_t t = 0;
+  void feed(const RadarFrame &f) {
+    for (uint8_t b : encodeReport(f, true)) {
+      if (parser.push(b) == Ld2410Parser::LD_FRAME) det.addFrame(parser.frame(), t);
+    }
+  }
+  // scene(t_seconds, frame&) fills one frame; run for seconds at 10 Hz
+  void run(double seconds, const std::function<void(double, RadarFrame &)> &scene) {
+    const uint32_t end = t + (uint32_t)(seconds * 1000);
+    while (t < end) {
+      RadarFrame f = {};
+      scene(t / 1000.0, f);
+      feed(f);
+      det.tick(t);
+      t += 100;
+      det.tick(t - 50);
+    }
+  }
+};
+
+// Real LD2410C engineering frames always report 0 stationary energy for
+// gates 0 and 1 (< 1.5 m); close-range movement appears as moving energy.
+static void emptyGates(RadarSim &s, RadarFrame &f) {
+  for (int g = 0; g < 9; g++) {
+    f.gateMoving[g] = clampE((g <= 1 ? 8 : 4) + s.white(2));
+    f.gateStill[g] = g <= 1 ? 0 : clampE(6 + s.white(2));
+  }
+}
+
+// Still person breathing at `cm`, breathing amplitude `amp` (energy units)
+// Gate i covers i x 0.75 m to (i + 1) x 0.75 m. Beyond 1.5 m the breathing
+// modulates the stationary energy; closer than that (gates 0-1) the chest
+// movement registers as moving energy and the radar reports a moving target.
+static void breathingPerson(RadarSim &s, RadarFrame &f, double t, double cm, double bpm, double amp, double noiseSigma) {
+  emptyGates(s, f);
+  const int g = (int)(cm / 75.0);
+  const double e = 52 + amp * sin(2 * M_PI * bpm / 60.0 * t) + s.noise(noiseSigma);
+  if (g <= 1) {
+    f.gateMoving[g] = clampE(e);
+    if (g < 8) f.gateMoving[g + 1] = clampE(e * 0.4);
+    f.target = RADAR_MOVING;
+    f.movingCm = (uint16_t)(cm + s.white(15));
+    f.movingEnergy = f.gateMoving[g];
+    f.detectCm = f.movingCm;
+    return;
+  }
+  f.gateStill[g] = clampE(e);
+  f.gateStill[g - 1] = clampE(g - 1 >= 2 ? e * 0.45 : 0);
+  if (g < 8) f.gateStill[g + 1] = clampE(e * 0.35);
+  f.target = RADAR_STATIONARY;
+  f.stillCm = (uint16_t)(cm + s.white(15));
+  f.stillEnergy = f.gateStill[g];
+  f.detectCm = f.stillCm;
+}
+
+static void testRadar() {
+  printf("\n=== Radar presence, passer-by and breathing ===\n");
+  char d[200];
+  // Empty scene
+  {
+    g_ev.clear(); RadarSim s(1); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(600, [&](double, RadarFrame &f) { emptyGates(s, f); f.target = RADAR_NONE; });
+    snprintf(d, sizeof d, "presence %d, breathing %d, rejections %d", countEv(TEV_PRESENCE_ON), countEv(TEV_BREATHING_ON),
+             countEv(TEV_PRESENCE_REJECTED));
+    check(countEv(TEV_PRESENCE_ON) == 0 && countEv(TEV_BREATHING_ON) == 0, "RAD  empty scene 10 min -> nothing", d);
+  }
+  // Still breathing person, several distances and rates
+  int found = 0, total = 0, breathFound = 0; double worstErr = 0, worstConfirm = 0, worstBreathT = 0;
+  const double dists[] = {60, 120, 200, 270};
+  const double rates[] = {10, 15, 22, 30};
+  for (double cm : dists) for (double bpm : rates) {
+    g_ev.clear(); RadarSim s((unsigned)(cm * 7 + bpm)); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(90, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, cm, bpm, 6.0, 1.5); });
+    total++;
+    const TagEvent *p = firstEv(TEV_PRESENCE_ON), *b = firstEv(TEV_BREATHING_ON);
+    if (p) { found++; if (p->timeMs / 1000.0 > worstConfirm) worstConfirm = p->timeMs / 1000.0; }
+    if (b) {
+      breathFound++;
+      worstErr = fmax(worstErr, fabs(b->value1 - bpm));
+      worstBreathT = fmax(worstBreathT, b->timeMs / 1000.0);
+    }
+  }
+  snprintf(d, sizeof d, "presence %d/%d (by %.1f s), breathing %d/%d (by %.0f s, worst rate error %.1f /min)", found, total,
+           worstConfirm, breathFound, total, worstBreathT, worstErr);
+  check(found == total && breathFound == total && worstErr <= 2.5 && worstConfirm <= 11.5, "RAD  still breathing person 0.6-2.7 m, 10-30 /min", d);
+
+  // Breathing at the limits
+  {
+    int ok = 0;
+    for (double bpm : {8.5, 38.0}) {
+      g_ev.clear(); RadarSim s((unsigned)bpm); RadarRun r; r.det.setEventHandler(onTagEvent);
+      r.run(120, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 150, bpm, 6.0, 1.0); });
+      const TagEvent *b = firstEv(TEV_BREATHING_ON);
+      if (b && fabs(b->value1 - bpm) < 0.15 * bpm) ok++;
+    }
+    snprintf(d, sizeof d, "%d/2 of 8.5 and 38 /min found within 15 %%", ok);
+    check(ok == 2, "RAD  breathing at the ends of the range (8.5, 38 /min)", d);
+  }
+  // Still person with no rhythm (random fluctuation) -> presence but no breathing
+  {
+    int falseBreath = 0, presence = 0;
+    for (int seed = 0; seed < 20; seed++) {
+      g_ev.clear(); RadarSim s(100 + seed); RadarRun r; r.det.setEventHandler(onTagEvent);
+      r.run(180, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 150, 15, 0.0, 4.0); });
+      if (countEv(TEV_PRESENCE_ON)) presence++;
+      if (countEv(TEV_BREATHING_ON)) falseBreath++;
+    }
+    snprintf(d, sizeof d, "presence %d/20, false breathing %d/20 (3 min each, coloured noise)", presence, falseBreath);
+    check(presence == 20 && falseBreath == 0, "RAD  stationary target without a rhythm", d);
+  }
+  // Person walking through the range
+  {
+    int falsePresence = 0, rejected = 0;
+    for (int k = 0; k < 10; k++) {
+      g_ev.clear(); RadarSim s(200 + k); RadarRun r; r.det.setEventHandler(onTagEvent);
+      const double speed = 60 + 10 * k;          // cm/s
+      r.run(40, [&](double t, RadarFrame &f) {
+        emptyGates(s, f);
+        const double x = -350 + speed * (t - 2);  // walks past at 80 cm lateral offset
+        const double cm = sqrt(x * x + 80 * 80);
+        if (t > 2 && cm < 300) {
+          const int g = (int)(cm / 75 + 0.5);
+          f.gateMoving[g] = clampE(75 + s.white(8));
+          f.target = RADAR_MOVING; f.movingCm = (uint16_t)cm; f.movingEnergy = f.gateMoving[g]; f.detectCm = (uint16_t)cm;
+        } else f.target = RADAR_NONE;
+      });
+      if (countEv(TEV_PRESENCE_ON)) falsePresence++;
+      if (countEv(TEV_PRESENCE_REJECTED, TR_WALKING) + countEv(TEV_PRESENCE_REJECTED, TR_TRANSIENT)) rejected++;
+    }
+    snprintf(d, sizeof d, "false presence %d/10, rejected as walking/transient %d/10 (0.6-1.5 m/s)", falsePresence, rejected);
+    check(falsePresence == 0 && rejected == 10, "RAD  person walking past the tag", d);
+  }
+  // Passer-by at constant range for a few seconds
+  {
+    g_ev.clear(); RadarSim s(300); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(30, [&](double t, RadarFrame &f) {
+      emptyGates(s, f);
+      if (t > 5 && t < 11) { f.target = RADAR_MOVING; f.movingCm = (uint16_t)(200 + s.white(10)); f.movingEnergy = 70; f.gateMoving[3] = 70; }
+      else f.target = RADAR_NONE;
+    });
+    snprintf(d, sizeof d, "presence %d, transient rejections %d", countEv(TEV_PRESENCE_ON), countEv(TEV_PRESENCE_REJECTED, TR_TRANSIENT));
+    check(countEv(TEV_PRESENCE_ON) == 0 && countEv(TEV_PRESENCE_REJECTED, TR_TRANSIENT) == 1, "RAD  6 s passer-by at 2 m", d);
+  }
+  // Target beyond the range
+  {
+    g_ev.clear(); RadarSim s(301); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(60, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 150, 15, 6, 1.5); f.stillCm = 380; });
+    check(countEv(TEV_PRESENCE_ON) == 0, "RAD  breathing person at 3.8 m (outside the 3 m range)", "ignored");
+  }
+  // Victim moving occasionally keeps presence; brief dropouts tolerated
+  {
+    g_ev.clear(); RadarSim s(302); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(120, [&](double t, RadarFrame &f) {
+      breathingPerson(s, f, t, 150, 14, 6, 1.5);
+      if (fmod(t, 30) > 20 && fmod(t, 30) < 22) { f.target = RADAR_BOTH; f.movingCm = 150; f.movingEnergy = 60; f.gateMoving[2] = 60; }
+      if (t > 60 && t < 63) f.target = RADAR_NONE;      // 3 s dropout
+    });
+    snprintf(d, sizeof d, "presence on %d, off %d", countEv(TEV_PRESENCE_ON), countEv(TEV_PRESENCE_OFF));
+    check(countEv(TEV_PRESENCE_ON) == 1 && countEv(TEV_PRESENCE_OFF) == 0, "RAD  victim moving now and then, 3 s dropout", d);
+  }
+  // Fan / machine: steady moving target, no breathing rhythm
+  {
+    g_ev.clear(); RadarSim s(303); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(120, [&](double, RadarFrame &f) {
+      emptyGates(s, f);
+      f.gateMoving[1] = clampE(70 + s.white(10));
+      f.gateStill[1] = clampE(35 + s.white(6));
+      f.target = RADAR_MOVING; f.movingCm = 100; f.movingEnergy = f.gateMoving[1];
+    });
+    snprintf(d, sizeof d, "presence %d, breathing %d (fusion max 40 < 75)", countEv(TEV_PRESENCE_ON), countEv(TEV_BREATHING_ON));
+    check(countEv(TEV_BREATHING_ON) == 0, "RAD  fan / machine at 1 m -> no breathing rhythm", d);
+  }
+  // Person leaves -> presence off
+  {
+    g_ev.clear(); RadarSim s(304); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(80, [&](double t, RadarFrame &f) { if (t < 50) breathingPerson(s, f, t, 120, 16, 6, 1.5); else { emptyGates(s, f); f.target = RADAR_NONE; } });
+    const TagEvent *off = firstEv(TEV_PRESENCE_OFF);
+    snprintf(d, sizeof d, "presence off at %.1f s (left at 50 s), breathing off %d", off ? off->timeMs / 1000.0 : -1.0, countEv(TEV_BREATHING_OFF));
+    check(off && off->timeMs >= 54000 && off->timeMs <= 56500 && countEv(TEV_BREATHING_OFF) == 1, "RAD  person leaves -> presence and breathing end", d);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SCD40 simulation: true CO2 at the sensor -> first-order sensor response ->
+// 5 s readings with noise, integer ppm
+// ---------------------------------------------------------------------------
+struct Co2Sim {
+  std::mt19937 rng;
+  std::normal_distribution<double> n01{0.0, 1.0};
+  double reading = 420, tau = 60;
+  explicit Co2Sim(unsigned seed, double start = 420, double tauS = 60) : rng(seed), reading(start), tau(tauS) {}
+};
+
+struct Co2Run {
+  Co2Detector det;
+  uint32_t t = 0;
+  // truth(t) in ppm at the sensor inlet; returns events
+  void run(Co2Sim &s, double seconds, const std::function<double(double)> &truth, double noise = 6.0) {
+    const uint32_t end = t + (uint32_t)(seconds * 1000);
+    double sensed = s.reading;
+    while (t < end) {
+      for (int k = 0; k < 50; k++) {              // 100 ms physics
+        const double c = truth((t + k * 100) / 1000.0);
+        sensed += (c - sensed) * (0.1 / s.tau);
+      }
+      t += 5000;
+      s.reading = sensed;
+      double v = sensed + noise * s.n01(s.rng);
+      det.addSample((uint16_t)(v + 0.5), 26.0f, 60.0f, t);
+    }
+  }
+};
+
+static void testCo2() {
+  printf("\n=== CO2 accumulation ===\n");
+  char d[200];
+  {
+    int falsePos = 0;
+    for (int seed = 0; seed < 10; seed++) {
+      g_ev.clear(); Co2Sim s(seed); Co2Run r; r.det.setEventHandler(onTagEvent);
+      r.run(s, 3600, [&](double) { return 420.0; });
+      falsePos += countEv(TEV_CO2_RISE_ON);
+    }
+    snprintf(d, sizeof d, "false accumulations %d in 10 h of ambient air (noise 6 ppm)", falsePos);
+    check(falsePos == 0, "CO2  constant ambient 420 ppm, 10 x 1 h", d);
+  }
+  {
+    int falsePos = 0;
+    for (int seed = 0; seed < 10; seed++) {
+      g_ev.clear(); Co2Sim s(50 + seed, 450); Co2Run r; r.det.setEventHandler(onTagEvent);
+      std::mt19937 w(seed); std::normal_distribution<double> step(0, 1.5); double drift = 0;
+      r.run(s, 3600, [&](double) { drift += step(w) * 0.1; if (drift > 80) drift = 80; if (drift < -80) drift = -80; return 450.0 + drift; });
+      falsePos += countEv(TEV_CO2_RISE_ON);
+    }
+    snprintf(d, sizeof d, "false accumulations %d in 10 h (random walk +/-80 ppm)", falsePos);
+    check(falsePos == 0, "CO2  wandering ambient (people in the building, HVAC)", d);
+  }
+  {
+    g_ev.clear(); Co2Sim s(70); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 3600, [&](double t) { return 420.0 + 0.1 * t / 60.0 * 60.0 / 60.0 * 5; });   // +5 ppm/min drift
+    check(countEv(TEV_CO2_RISE_ON) == 0, "CO2  slow drift +5 ppm/min for 1 h", countEv(TEV_CO2_RISE_ON) ? "accumulation" : "no accumulation");
+  }
+  // Victim breathing in voids of different sizes (0.3 L/min CO2 -> 300 ppm/min per m^3)
+  {
+    const double rates[] = {300, 60, 25, 18};
+    const char *names[] = {"1 m^3", "5 m^3", "12 m^3", "17 m^3"};
+    for (int i = 0; i < 4; i++) {
+      g_ev.clear(); Co2Sim s(80 + i); Co2Run r; r.det.setEventHandler(onTagEvent);
+      const double rate = rates[i];
+      r.run(s, 900, [&](double t) { return t < 60 ? 430.0 : fmin(430.0 + rate * (t - 60) / 60.0, 40000.0); });
+      const TagEvent *on = firstEv(TEV_CO2_RISE_ON);
+      snprintf(d, sizeof d, "%s void (+%.0f ppm/min): detected %s%.0f s after breathing started", names[i], rate,
+               on ? "" : "NOT ", on ? on->timeMs / 1000.0 - 60 : 0.0);
+      const double limit = rate >= 60 ? 150 : 420;
+      char name[80]; snprintf(name, sizeof name, "CO2  victim in a %s void", names[i]);
+      check(on && on->timeMs / 1000.0 - 60 <= limit, name, d);
+    }
+  }
+  // Accumulation holds on the plateau, ends when ventilated
+  {
+    g_ev.clear(); Co2Sim s(90); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 1800, [&](double t) {
+      if (t < 60) return 430.0;
+      if (t < 360) return 430.0 + 100.0 * (t - 60) / 60.0;      // rise to 930
+      if (t < 1200) return 930.0;                               // equilibrium (ventilated void)
+      return 430.0;                                             // void opened
+    });
+    const TagEvent *on = firstEv(TEV_CO2_RISE_ON), *off = firstEv(TEV_CO2_RISE_OFF);
+    snprintf(d, sizeof d, "on at %.0f s, off at %.0f s (plateau 360-1200 s, opened at 1200 s)", on ? on->timeMs / 1000.0 : -1.0,
+             off ? off->timeMs / 1000.0 : -1.0);
+    check(on && off && off->timeMs > 1200000 && off->timeMs < 1500000, "CO2  flag held on the plateau, cleared after opening", d);
+  }
+  // Rescuer breath puff: exhaled air (4-5 % CO2) mixing at the sensor for a few seconds
+  {
+    int falsePos = 0, puffs = 0;
+    for (int seed = 0; seed < 12; seed++) {
+      g_ev.clear(); Co2Sim s(100 + seed); Co2Run r; r.det.setEventHandler(onTagEvent);
+      const double peak = 2000 + 500 * seed;                     // 2000-7500 ppm at the inlet
+      const double dur = 2 + seed % 4;                           // 2-5 s
+      r.run(s, 600, [&](double t) { return (t > 120 && t < 120 + dur) ? peak : 430.0; });
+      falsePos += countEv(TEV_CO2_RISE_ON);
+      puffs += countEv(TEV_CO2_REJECTED);
+    }
+    snprintf(d, sizeof d, "false accumulations %d / 12, puffs/short rises reported %d", falsePos, puffs);
+    check(falsePos == 0, "CO2  single breath puff on the sensor (2-7.5 % mixed, 2-5 s)", d);
+  }
+  // Tag pushed into a void a victim has occupied for hours: CO2 already at a
+  // plateau, the sensor sees a step (filtered by its 60 s response), not a ramp.
+  {
+    g_ev.clear(); Co2Sim s(140); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 900, [&](double t) { return t < 60 ? 430.0 : 1800.0; });
+    Co2Status st; r.det.getStatus(r.t, st);
+    const TagEvent *on = firstEv(TEV_CO2_RISE_ON);
+    snprintf(d, sizeof d, "accumulation at %.0f s after insertion, still held at 15 min: %s", on ? on->timeMs / 1000.0 - 60 : -1.0,
+             st.accumulation ? "yes" : "no");
+    check(on && on->timeMs <= 240000 && st.accumulation, "CO2  tag inserted into a long-occupied void (step to 1800 ppm)", d);
+  }
+  // A rescuer breathing close to the tag for a minute, then leaving: like a
+  // victim while it lasts (fusion hold-off covers it); must clear once gone.
+  {
+    g_ev.clear(); Co2Sim s(150); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 900, [&](double t) { return (t > 60 && t < 120 && fmod(t, 4.0) < 1.5) ? 5000.0 : 430.0; });
+    Co2Status st; r.det.getStatus(r.t, st);
+    const TagEvent *off = firstEv(TEV_CO2_RISE_OFF);
+    snprintf(d, sizeof d, "accumulations %d, cleared %s (left at 120 s), active at 15 min: %s", countEv(TEV_CO2_RISE_ON),
+             off ? "yes" : "n/a", st.accumulation ? "yes" : "no");
+    check(!st.accumulation && (countEv(TEV_CO2_RISE_ON) == 0 || (off && off->timeMs < 480000)),
+          "CO2  rescuer breathing near the tag for 60 s, then leaving", d);
+  }
+  // Someone breathing repeatedly right next to the tag (victim's face nearby)
+  {
+    g_ev.clear(); Co2Sim s(130); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 600, [&](double t) {
+      if (t < 60) return 430.0;
+      const double phase = fmod(t, 4.0);
+      return (phase < 1.5 ? 1500.0 : 430.0) + 40.0 * (t - 60) / 60.0;   // exhalations every 4 s + accumulation
+    });
+    const TagEvent *on = firstEv(TEV_CO2_RISE_ON);
+    snprintf(d, sizeof d, "accumulation %s at %.0f s", on ? "confirmed" : "NOT confirmed", on ? on->timeMs / 1000.0 : 0.0);
+    check(on != nullptr, "CO2  steady breathing close to the sensor", d);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion Core
+// ---------------------------------------------------------------------------
+struct FusionRun {
+  FusionCore f;
+  FusionInputs in = {};
+  uint32_t t = 0;
+  FusionRun() {
+    in.imuValid = true; in.radarValid = true; in.co2Valid = true;
+  }
+  void run(double seconds, const std::function<void(double, FusionInputs &)> &step = nullptr) {
+    const uint32_t end = t + (uint32_t)(seconds * 1000);
+    while (t < end) {
+      in.now = t;
+      if (step) step(t / 1000.0, in);
+      f.update(in);
+      t += 100;
+    }
+  }
+  FusionStatus st() { FusionStatus s; f.getStatus(t, s); return s; }
+};
+
+static void testFusion() {
+  printf("\n=== Fusion Core ===\n");
+  char d[200];
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.in.radarPresence = true; r.in.radarBreathing = true; r.in.co2Accumulation = true; r.in.co2RiseStartMs = 0;
+    r.run(59);
+    FusionStatus a = r.st();
+    r.run(2);
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "state at 59 s %s/LPI %u, at 61 s %s/LPI %u", a.state == TAG_HOLD_OFF ? "HOLD-OFF" : "?", a.lpi,
+             b.state == TAG_ARMED ? "ARMED" : "?", b.lpi);
+    check(a.state == TAG_HOLD_OFF && a.lpi == 0 && b.state == TAG_ARMED, "FUS  power-up hold-off: nothing counts for 60 s", d);
+    r.run(70);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "LPI %u (presence %u, breathing %u, CO2 %u), alerts %u", c.lpi, c.presencePts, c.breathingPts, c.co2Pts, c.alerts);
+    check(c.lpi == 80 && c.alert && c.alerts == 1, "FUS  presence + breathing + CO2 rise = 80 -> VICTIM ALERT", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.radarPresence = true; r.in.imuMovement = true;
+    r.run(30);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "LPI %u, alert %d", a.lpi, a.alert);
+    check(a.lpi == 60 && !a.alert, "FUS  presence + tapping = 60 -> no alert", d);
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = r.t;
+    r.run(59);
+    FusionStatus b = r.st();
+    r.run(5);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "CO2 waiting %d (LPI %u), then LPI %u alert %d", b.co2Waiting, b.lpi, c.lpi, c.alert);
+    check(b.lpi == 60 && c.lpi == 85 && c.alert, "FUS  + CO2 rise sustained 60 s after arming -> 85, alert", d);
+    r.in.imuMovement = false;
+    r.run(60);
+    FusionStatus e = r.st();
+    snprintf(d, sizeof d, "LPI %u after tapping stops, alert %d", e.lpi, e.alert);
+    check(e.lpi == 65 && e.alert, "FUS  alert held at 65 (>= 60) after tapping stops", d);
+    r.in.radarPresence = false; r.in.co2Accumulation = false;
+    r.run(29);
+    FusionStatus g = r.st();
+    r.run(2);
+    FusionStatus h = r.st();
+    check(g.alert && !h.alert && countEv(TEV_ALERT_OFF) == 1, "FUS  alert clears 30 s after LPI falls below 60", "hysteresis");
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    // rescuer handles the tag: sustained rotation
+    r.run(4, [](double, FusionInputs &in) { in.imuRotating = true; in.imuGyroDps = 30; });
+    r.in.imuRotating = false; r.in.imuGyroDps = 0;
+    FusionStatus a = r.st();
+    r.run(4);
+    FusionStatus b = r.st();
+    r.in.radarPresence = true; r.in.radarBreathing = true; r.in.co2Accumulation = true; r.in.co2RiseStartMs = r.t;
+    r.in.imuMovement = true;                                          // knocks while placing
+    r.run(50);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "after handling %s, still 4 s -> %s, LPI during hold-off %u", a.state == TAG_PLACING ? "PLACING" : "?",
+             b.state == TAG_HOLD_OFF ? "HOLD-OFF" : "?", c.lpi);
+    check(a.state == TAG_PLACING && b.state == TAG_HOLD_OFF && c.lpi == 0 && c.alerts == 0, "FUS  re-placement: handling -> hold-off, nothing counts", d);
+    r.run(15);
+    FusionStatus e = r.st();
+    snprintf(d, sizeof d, "armed: IMU stale %d (pts %u), CO2 waiting %d, LPI %u", e.imuStale, e.imuPts, e.co2Waiting, e.lpi);
+    check(e.state == TAG_ARMED && e.imuPts == 0 && e.imuStale, "FUS  movement flag from before arming is ignored", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.radarPresence = true;
+    r.in.radarPasserBySeen = true; r.in.radarLastPasserByMs = r.t;      // someone walked past
+    r.run(20);
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = r.t - 10000;
+    r.run(90);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "CO2 pts %u, suppressed %d, ignored events %d", a.co2Pts, a.co2Suppressed, countEv(TEV_FUSION_IGNORED, TR_PASSERBY));
+    check(a.co2Pts == 0 && a.co2Suppressed && countEv(TEV_FUSION_IGNORED, TR_PASSERBY) == 1, "FUS  CO2 rise after a passer-by is not counted", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.run(1, [](double, FusionInputs &in) { in.imuFreeFall = true; in.imuRotating = true; });
+    r.in.imuFreeFall = false; r.in.imuRotating = false;
+    r.run(4);
+    FusionStatus a = r.st();
+    r.run(16);
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "after the fall %s, 20 s later %s", a.state == TAG_SETTLING ? "SETTLING" : "?", b.state == TAG_ARMED ? "ARMED" : "?");
+    check(a.state == TAG_SETTLING && b.state == TAG_ARMED, "FUS  secondary collapse -> 15 s settling (no rescuer hold-off)", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    // victim body movement: short rotation bursts below the handling limits
+    r.run(60, [](double t, FusionInputs &in) { const double p = fmod(t, 6); in.imuRotating = p < 0.6; in.imuGyroDps = p < 0.6 ? 15 : 0; });
+    FusionStatus a = r.st();
+    check(a.state == TAG_ARMED && a.placements == 0, "FUS  victim body movement (0.6 s, 15 deg/s) does not disarm", a.state == TAG_ARMED ? "stays ARMED" : "disarmed");
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.in.imuValid = false;
+    r.run(29);
+    FusionStatus a = r.st();
+    r.run(2);
+    FusionStatus b = r.st();
+    check(a.state == TAG_STARTING && b.state == TAG_HOLD_OFF, "FUS  no IMU: hold-off starts on the 30 s timer", "fallback");
+  }
+}
+
+int main() {
+  testParser();
+  testRadar();
+  testCo2();
+  testFusion();
+  printf("\n%d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}
