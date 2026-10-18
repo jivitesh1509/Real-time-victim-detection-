@@ -3452,6 +3452,7 @@ static void scdService(uint32_t now) {
       if (!scdReadWords(g_scd.serial, 3)) { scdMissing(now); break; }
       if (!g_scd.found) {
         g_scd.found = true;
+        publishCo2Snapshot(now);                  // the message reads the serial from the snapshot
         postTagEvent(TEV_CO2_FOUND, now, 0, 0.0f, 0.0f);
       }
       scdGoto(SCD_SET_ASC, now, 0);
@@ -3798,7 +3799,10 @@ static bool radarConfigure(uint32_t now) {
     g_radarHealth.fwMajor = ack.data[3];
     g_radarHealth.fwBugfix = (uint32_t)ack.data[4] | ((uint32_t)ack.data[5] << 8) |
                              ((uint32_t)ack.data[6] << 16) | ((uint32_t)ack.data[7] << 24);
-    if (firstTime) postTagEvent(TEV_RADAR_FOUND, now, g_radarHealth.fwMajor, g_radarHealth.fwMinor, 0.0f);
+    if (firstTime) {
+      publishRadarSnapshot(now);                  // the message reads the version from the snapshot
+      postTagEvent(TEV_RADAR_FOUND, now, g_radarHealth.fwMajor, g_radarHealth.fwMinor, 0.0f);
+    }
   }
 
   bool needGates = true;
