@@ -74,6 +74,7 @@ static const float    RADAR_WALK_CM          = 120.0f;   // distance change that
 static const float    RADAR_DIST_TAU_MS      = 1500.0f;  // smoothing of the target distance
 static const uint32_t RADAR_LOST_MS          = 5000UL;   // absence that ends an unconfirmed target
 static const uint32_t RADAR_HOLD_MS          = 120000UL; // a confirmed, still person may fade for minutes
+static const uint32_t RADAR_REACQUIRE_MS     = 30000UL;  // back at the same spot this soon = same person
 static const uint32_t RADAR_MIN_TRACK_FRAMES = 10;       // shorter blips are radar noise
 static const uint32_t RADAR_TIMEOUT_MS       = 2000UL;   // no report frame -> radar fault
 static const uint32_t RADAR_RETRY_MS         = 3000UL;   // re-configuration interval
@@ -89,6 +90,8 @@ static const uint32_t BREATH_ANALYSIS_MS     = 2000UL;   // analysis interval
 static const uint8_t  BREATH_MISS_LIMIT      = 5;        // failed analyses that end the rhythm
 static const uint8_t  BREATH_GATE_SWITCH     = 10;       // energy lead needed to change gate
 static const uint32_t BREATH_GATE_HOLD_MS    = 3000UL;   // ... held this long
+static const float    BREATH_BURST_MADS      = 5.0f;     // movement burst: this many MADs off the level
+static const float    BREATH_MAX_BURST       = 0.40f;    // windows with more movement hold no rhythm
 
 // ---------- SCD40 CO2 sensor (I2C 0x62, shared bus) ----------
 static const uint16_t CO2_SENSOR_ALTITUDE_M  = 920;      // site altitude (Bengaluru ~920 m)
@@ -110,6 +113,7 @@ static const uint32_t CO2_REPORT_RISE_MS     = 20000UL;  // shorter aborted rise
 static const float    CO2_PUFF_JUMP_PPM      = 100.0f;   // jump between two readings = breath puff
 static const uint32_t CO2_PUFF_BLOCK_MS      = 120000UL; // an isolated puff blocks CO2 evidence
 static const uint32_t CO2_PUFF_WINDOW_MS     = 60000UL;  // 3+ jumps in this window = steady breathing
+static const float    CO2_FLOOR_STEP_PPM     = 15.0f;    // 2-min floor rising this much twice = void filling
 static const uint16_t CO2_POOR_PPM           = 1000;     // environment bands (UBA indoor guide)
 static const uint16_t CO2_HIGH_PPM           = 2000;
 static const uint16_t CO2_HAZARD_PPM         = 5000;     // OSHA PEL / NIOSH REL 8 h TWA
@@ -131,7 +135,8 @@ static const uint32_t FUSION_STILL_MS        = 3000UL;   // tag still this long 
 static const uint32_t FUSION_NO_IMU_MS       = 30000UL;  // start without an IMU after this
 static const uint32_t FUSION_ROTATION_MS     = 1000UL;   // sustained rotation = handling
 static const float    FUSION_HANDLING_DPS    = 45.0f;    // fast turn = handling
-static const uint32_t FUSION_PASSERBY_MARGIN_MS = 90000UL; // passer-by before a CO2 rise blocks it
+static const uint32_t FUSION_FALL_LINK_MS    = 3000UL;   // a fall this soon after the first movement = its own tumble
+static const uint32_t FUSION_PASSERBY_MARGIN_MS = 90000UL; // a passer-by's breath may raise CO2 this long
 
 // ------------- IMU CONFIGURATION (identical to MPU6050_ESP32S3 v2.1) -------------
 // ---------- Hardware and reporting ----------
@@ -1749,7 +1754,8 @@ enum TagEventType : uint8_t {
   TEV_RADAR_FAULT,                   // count = fault number
   TEV_RADAR_RECOVERED,               // count = recovery number
   TEV_RADAR_RESOLUTION,              // radar was at 0.2 m gates: set back to 0.75 m and restarted
-  TEV_PRESENCE_ON,                   // v1 = distance m, v2 = seconds followed, count = 1 moving / 2 still / 3 both
+  TEV_PRESENCE_ON,                   // v1 = distance m, v2 = seconds followed, count = 1 moving / 2 still / 3 both,
+                                     //   + 4 when seen only in the per-gate energies
   TEV_PRESENCE_OFF,                  // v1 = seconds present
   TEV_PRESENCE_REJECTED,             // reason, v1 / v2 per reason
   TEV_BREATHING_ON,                  // v1 = breaths/min, v2 = rhythm quality, count = gate
@@ -1765,7 +1771,7 @@ enum TagEventType : uint8_t {
   TEV_CO2_BAND,                      // count = new band, v1 = ppm
   TEV_TAG_STATE,                     // count = new TagState, v1 = hold-off seconds
   TEV_ALERT_ON,                      // count = LPI, v1 = component bit mask, v2 = radar distance m
-  TEV_ALERT_OFF,                     // v1 = seconds the alert was active
+  TEV_ALERT_OFF,                     // v1 = seconds the alert was active; reason TR_NONE = LPI low, TR_HANDLED
   TEV_FUSION_IGNORED                 // reason, v1 per reason
 };
 
@@ -1776,7 +1782,9 @@ enum TagReason : uint8_t {
   TR_INTERMITTENT,                   // radar target seen in too few frames (v1 = %)
   TR_PUFF,                           // isolated breath puff on the CO2 sensor (v1 = ppm jump)
   TR_SHORT_RISE,                     // CO2 rise ended before it was sustained (v1 = s, v2 = ppm)
-  TR_PASSERBY,                       // CO2 rise while people walked past the tag (v1 = s ago)
+  TR_WEAK_RISE,                      // CO2 rise long enough but too small or decaying (v1 = s, v2 = ppm)
+  TR_PASSERBY,                       // CO2 rise waits: people passed the tag (v1 = s ago, v2 = s to wait)
+  TR_HANDLED,                        // alert cleared because the tag was picked up / moved
   TR_HOLDOFF,                        // evidence arrived before the tag was armed
   TR_STALE_MOVEMENT                  // IMU movement flag started before arming
 };
@@ -1847,12 +1855,15 @@ struct RadarStatus {
   bool     tracking;                 // a candidate target is being followed
   float    trackSeconds, trackDistM, duty;
   bool     presence;                 // confirmed, stable presence      -> LPI presence points
+  bool     presenceHeld;             // ... held, no return for more than 1 s (heldSeconds)
+  bool     fromGates;                // ... seen only in the per-gate energies (chip reports no target)
+  float    heldSeconds;
   bool     breathing;                // breathing rhythm confirmed      -> LPI breathing points
   float    breathBpm, breathQuality, presenceSeconds;
-  uint8_t  breathGate;
+  uint8_t  breathGate, breathBurstPct;   // gate followed, % of the last window bridged (movement)
   bool     passerBySeen;
   uint32_t lastPasserByMs;
-  uint32_t frames, presences, breathings, rejections;
+  uint32_t frames, presences, breathings, rejections, passerBys;
 };
 
 class RadarDetector {
@@ -1866,8 +1877,11 @@ public:
 
   // Forgets every target (sensor fault or reconfiguration).
   void reset(uint32_t now) {
+    if (pendingPasserBy_) markPasserBy(pendingPasserByMs_);
+    pendingPasserBy_ = false;
     if (presence_) endPresence(now);
     tracking_ = false;
+    reacquired_ = false;
     presence_ = false;
     inRange_ = false;
     frameSeen_ = false;
@@ -1889,9 +1903,11 @@ public:
     // The chip may not report a motionless person it never saw move (a victim
     // already present at power-up). Its per-gate stationary energies above
     // its own thresholds are therefore checked here as well.
-    if (!still && f.engineering) still = stillFromGates(f, stillCm);
+    bool fromGates = false;
+    if (!still && f.engineering) still = fromGates = stillFromGates(f, stillCm);
     const bool moving = (f.target & RADAR_MOVING) && movingDistance(f, movingCm) && movingCm <= RADAR_RANGE_CM;
     inRange_ = moving || still;
+    if (inRange_) gateOnly_ = fromGates && !moving;
     if (presence_) {
       // A moving target more than a gate away from where the person was
       // confirmed: they are getting up and leaving (or someone else walks
@@ -1902,8 +1918,16 @@ public:
     if (inRange_) {
       const float d = still ? (float)stillCm : (float)movingCm;
       markSlot();
-      if (!tracking_) startTrack(d, now);
-      else followTrack(d, dt, now);
+      if (!tracking_) {
+        // Back at the same spot soon after a presence ended: the same person,
+        // whose return faded - not someone passing the tag.
+        reacquired_ = presenceEnded_ && Elapsed::ms(now, presenceEndMs_) <= RADAR_REACQUIRE_MS &&
+                      fabsf(d - presenceEndCm_) <= RADAR_GATE_CM;
+        startTrack(d, now);
+      } else {
+        followTrack(d, dt, now);
+      }
+      if (moving) trackMovingFrames_++;
       lastSeenMs_ = now;
     }
     if (f.engineering && tracking_) selectBreathGate(f, now);
@@ -1923,9 +1947,10 @@ public:
           presenceStartMs_ = now;
           presenceCm_ = distEma_;
           leaving_ = false;
+          pendingPasserBy_ = false;      // the person who walked in stayed: not a passer-by
           presences_++;
-          emit(TEV_PRESENCE_ON, TR_NONE, now, frame_.target & RADAR_BOTH, distEma_ / 100.0f,
-               Elapsed::ms(now, trackStartMs_) / 1000.0f);
+          emit(TEV_PRESENCE_ON, TR_NONE, now, (frame_.target & RADAR_BOTH) | (gateOnly_ ? 4u : 0u),
+               distEma_ / 100.0f, Elapsed::ms(now, trackStartMs_) / 1000.0f);
         }
       }
     }
@@ -1951,16 +1976,21 @@ public:
     st.duty = slotDuty();
     st.presence = presence_;
     st.presenceSeconds = presence_ ? Elapsed::ms(now, presenceStartMs_) / 1000.0f : 0.0f;
+    st.presenceHeld = presence_ && Elapsed::ms(now, lastSeenMs_) > 1000UL;
+    st.heldSeconds = st.presenceHeld ? Elapsed::ms(now, lastSeenMs_) / 1000.0f : 0.0f;
+    st.fromGates = presence_ && gateOnly_;
     st.breathing = breathing_;
     st.breathBpm = breathBpm_;
     st.breathQuality = lastQuality_;
     st.breathGate = breathGate_;
+    st.breathBurstPct = (uint8_t)(lastBurst_ * 100UL / BREATH_SAMPLES);
     st.passerBySeen = passerBySeen_;
     st.lastPasserByMs = lastPasserByMs_;
     st.frames = frames_;
     st.presences = presences_;
     st.breathings = breathings_;
     st.rejections = rejections_;
+    st.passerBys = passerBys_;
   }
 
 private:
@@ -2023,6 +2053,7 @@ private:
     distEma_ = d;
     distMin_ = distMax_ = d;
     trackFrames_ = 1;
+    trackMovingFrames_ = 0;
     clearSlots(now);
     markSlot();
   }
@@ -2034,45 +2065,64 @@ private:
     if (distEma_ < distMin_) distMin_ = distEma_;
     if (distEma_ > distMax_) distMax_ = distEma_;
     if (distMax_ - distMin_ <= RADAR_WALK_CM) return;
-    // The target walked through the range: a person passing the tag.
-    markPasserBy(now);
     if (!presence_) {
+      // The target walked through the range: a person passing the tag. The
+      // mark becomes final when the new track ends - someone who walked in
+      // and stayed (a victim crawling into place) is not a passer-by.
+      if (!reacquired_) holdPasserBy(now);
       rejections_++;
       emit(TEV_PRESENCE_REJECTED, TR_WALKING, now, 0, (distMax_ - distMin_) / 100.0f,
            Elapsed::ms(now, trackStartMs_) / 1000.0f);
       startTrack(distEma_, now);       // follow it again from where it is now
     } else {
-      distMin_ = distMax_ = distEma_;  // keep the confirmed presence, re-centre
+      // The confirmed person moves (not a passer-by): keep the presence, re-centre.
+      distMin_ = distMax_ = distEma_;
       leaving_ = true;                 // if it disappears now, it walked away: no long hold
     }
   }
 
   void endTrack(uint32_t now) {
     const float seconds = Elapsed::ms(lastSeenMs_, trackStartMs_) / 1000.0f;
+    if (pendingPasserBy_) markPasserBy(pendingPasserByMs_);
+    pendingPasserBy_ = false;
     if (presence_) {
       endPresence(now);
     } else if (trackFrames_ >= RADAR_MIN_TRACK_FRAMES) {
       rejections_++;
       if (Elapsed::ms(lastSeenMs_, trackStartMs_) < RADAR_CONFIRM_MS) {
-        markPasserBy(lastSeenMs_);
+        // A brief target that moved: a person passing. A still return that
+        // flickers is not marked - it may be a weakly seen victim.
+        if (!reacquired_ && trackMovingFrames_ * 2 >= trackFrames_) markPasserBy(lastSeenMs_);
         emit(TEV_PRESENCE_REJECTED, TR_TRANSIENT, now, 0, seconds, distEma_ / 100.0f);
       } else {
         emit(TEV_PRESENCE_REJECTED, TR_INTERMITTENT, now, 0, slotDuty() * 100.0f, distEma_ / 100.0f);
       }
     }
     tracking_ = false;
+    reacquired_ = false;
     breathReset();
   }
 
   void endPresence(uint32_t now) {
     if (breathing_) stopBreathing(now);
     presence_ = false;
+    presenceEnded_ = true;
+    presenceEndMs_ = now;
+    presenceEndCm_ = presenceCm_;
     emit(TEV_PRESENCE_OFF, TR_NONE, now, 0, Elapsed::ms(now, presenceStartMs_) / 1000.0f, 0.0f);
   }
 
+  // People passing the tag (their breath can raise CO2 for a while).
   void markPasserBy(uint32_t t) {
+    if (!passerBySeen_ || (int32_t)(t - lastPasserByMs_) > 0) lastPasserByMs_ = t;
     passerBySeen_ = true;
-    lastPasserByMs_ = t;
+    passerBys_++;
+  }
+
+  void holdPasserBy(uint32_t t) {
+    if (pendingPasserBy_) markPasserBy(pendingPasserByMs_);
+    pendingPasserBy_ = true;
+    pendingPasserByMs_ = t;
   }
 
   // ---------- 100 ms PRESENCE SLOTS (duty over the last RADAR_CONFIRM_MS) ----------
@@ -2167,17 +2217,27 @@ private:
   }
 
   void analyseBreath(uint32_t now) {
-    // Large body movements break the rhythm, so they cannot fake a breathing rate.
     static float x[BREATH_SAMPLES];
     static float y[BREATH_SAMPLES];
+    static bool  burst[BREATH_SAMPLES];
     for (uint16_t i = 0; i < BREATH_SAMPLES; i++) x[i] = breathBuf_[(breathHead_ + i) % BREATH_SAMPLES];
+    // A knock or an arm movement puts a burst of energy into the gate. Those
+    // samples are left out of the rhythm search, so a victim who keeps
+    // knocking still shows the breathing in between. A window that is mostly
+    // movement holds no rhythm (large body movements cannot fake one), and
+    // without a current return there is no evidence at all.
+    const uint16_t bursts = markBursts(x, y, burst);
+    const bool usable = presence_ && Elapsed::ms(now, lastSeenMs_) <= 2000UL &&
+                        bursts <= (uint16_t)(BREATH_MAX_BURST * BREATH_SAMPLES);
     float bpm = 0.0f;
     float quality = 0.0f;
-    const bool valid = presence_ && findRhythm(x, y, bpm, quality);
+    const bool valid = usable && findRhythm(x, burst, y, bpm, quality);
     lastQuality_ = quality;
+    lastBurst_ = bursts;
 
     if (valid) {
       misses_ = 0;
+      undecided_ = 0;
       rates_[validRun_ % BREATH_CONFIRM_COUNT] = bpm;
       if (validRun_ < 0xFF) validRun_++;
       if (breathing_) {
@@ -2198,40 +2258,113 @@ private:
           emit(TEV_BREATHING_ON, TR_NONE, now, breathGate_, breathBpm_, quality);
         }
       }
+    } else if (usable && bursts > 0) {
+      // Movement in the window and no clear rhythm: undecided. It neither
+      // confirms nor breaks the rhythm, unless it goes on for long.
+      if (breathing_ && ++undecided_ >= 3 * BREATH_MISS_LIMIT) stopBreathing(now);
     } else {
       validRun_ = 0;
       if (breathing_ && ++misses_ >= BREATH_MISS_LIMIT) stopBreathing(now);
     }
   }
 
-  // Autocorrelation search for the breathing period. Returns false when the
-  // window holds no clear rhythm.
-  static bool findRhythm(const float *x, float *y, float &bpm, float &quality) {
-    double prefix = 0.0;
-    static double cum[BREATH_SAMPLES + 1];
-    cum[0] = 0.0;
-    for (uint16_t i = 0; i < BREATH_SAMPLES; i++) {
-      prefix += x[i];
-      cum[i + 1] = prefix;
+  // Marks the samples that lie more than BREATH_BURST_MADS median absolute
+  // deviations from the window's level (the median of each quarter, joined
+  // linearly), with a 1 s margin. Returns the number of samples marked.
+  static uint16_t markBursts(const float *x, float *tmp, bool *burst) {
+    static float dev[BREATH_SAMPLES];
+    const uint16_t n = BREATH_SAMPLES;
+    float centre[4];
+    for (uint8_t b = 0; b < 4; b++) {
+      const uint16_t lo = (uint16_t)(b * n / 4), hi = (uint16_t)((b + 1) * n / 4);
+      for (uint16_t i = lo; i < hi; i++) tmp[i - lo] = x[i];
+      centre[b] = median(tmp, hi - lo);
     }
+    for (uint16_t i = 0; i < n; i++) {
+      const float pos = (i + 0.5f) * 4.0f / n - 0.5f;   // in quarters; quarter b is centred at b
+      float level = centre[0];
+      if (pos >= 3.0f) {
+        level = centre[3];
+      } else if (pos > 0.0f) {
+        const uint8_t b = (uint8_t)pos;
+        level = centre[b] + (pos - b) * (centre[b + 1] - centre[b]);
+      }
+      dev[i] = fabsf(x[i] - level);
+      tmp[i] = dev[i];
+      burst[i] = false;
+    }
+    float mad = median(tmp, n);
+    if (mad < BREATH_MIN_STD) mad = BREATH_MIN_STD;
+    const float limit = BREATH_BURST_MADS * mad;
+    for (uint16_t i = 0; i < n; i++) {
+      if (dev[i] <= limit) continue;
+      const uint16_t lo = i >= BREATH_FS_HZ ? i - BREATH_FS_HZ : 0;
+      const uint16_t hi = i + BREATH_FS_HZ < n ? i + BREATH_FS_HZ : n - 1;
+      for (uint16_t k = lo; k <= hi; k++) burst[k] = true;
+    }
+    uint16_t count = 0;
+    for (uint16_t i = 0; i < n; i++) count += burst[i] ? 1 : 0;
+    return count;
+  }
+
+  // Sorts v (insertion sort; n <= BREATH_SAMPLES) and returns its median.
+  static float median(float *v, uint16_t n) {
+    for (uint16_t i = 1; i < n; i++) {
+      const float key = v[i];
+      int j = (int)i - 1;
+      while (j >= 0 && v[j] > key) {
+        v[j + 1] = v[j];
+        j--;
+      }
+      v[j + 1] = key;
+    }
+    return (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+  }
+
+  // Autocorrelation search for the breathing period over the samples not
+  // marked as movement. Returns false when the window holds no clear rhythm.
+  static bool findRhythm(const float *x, const bool *skip, float *y, float &bpm, float &quality) {
+    static double cumX[BREATH_SAMPLES + 1];
+    static uint16_t cumN[BREATH_SAMPLES + 1];
+    cumX[0] = 0.0;
+    cumN[0] = 0;
+    for (uint16_t i = 0; i < BREATH_SAMPLES; i++) {
+      cumX[i + 1] = cumX[i] + (skip[i] ? 0.0 : x[i]);
+      cumN[i + 1] = (uint16_t)(cumN[i] + (skip[i] ? 0 : 1));
+    }
+    const uint16_t used = cumN[BREATH_SAMPLES];
+    if (used < BREATH_SAMPLES / 2) return false;
+    // 10 s moving-average high-pass
     double energy = 0.0;
     for (uint16_t i = 0; i < BREATH_SAMPLES; i++) {
+      y[i] = 0.0f;
+      if (skip[i]) continue;
       const int lo = i >= BREATH_HP_HALF ? i - BREATH_HP_HALF : 0;
       const int hi = i + BREATH_HP_HALF < BREATH_SAMPLES ? i + BREATH_HP_HALF : BREATH_SAMPLES - 1;
-      const double ma = (cum[hi + 1] - cum[lo]) / (hi - lo + 1);
+      const double ma = (cumX[hi + 1] - cumX[lo]) / (cumN[hi + 1] - cumN[lo]);
       y[i] = (float)(x[i] - ma);
       energy += (double)y[i] * y[i];
     }
-    const double var = energy / BREATH_SAMPLES;
-    if (sqrt(var) < BREATH_MIN_STD) return false;
+    const double var = energy / used;
+    if (sqrt(var) < BREATH_MIN_STD || var <= 0.0) return false;
 
     // Biased autocorrelation: long lags (few overlapping samples) are
-    // discounted, so slow noise does not pass for a slow rhythm.
+    // discounted, so slow noise does not pass for a slow rhythm. With
+    // movement left out, each lag is averaged over the pairs it still has
+    // and discounted by the square root of the share of pairs lost (fewer
+    // pairs, noisier estimate).
     float r[BREATH_MAX_LAG + 2];
     for (uint8_t k = BREATH_MIN_LAG - 1; k <= BREATH_MAX_LAG + 1; k++) {
       double acc = 0.0;
-      for (uint16_t i = 0; i + k < BREATH_SAMPLES; i++) acc += (double)y[i] * y[i + k];
-      r[k] = (float)(acc / energy);
+      uint16_t pairs = 0;
+      for (uint16_t i = 0; i + k < BREATH_SAMPLES; i++) {
+        if (skip[i] || skip[i + k]) continue;
+        acc += (double)y[i] * y[i + k];
+        pairs++;
+      }
+      const double full = BREATH_SAMPLES - k;
+      r[k] = pairs < BREATH_SAMPLES / 4 ? 0.0f
+                                        : (float)(acc / pairs / var * (full / BREATH_SAMPLES) * sqrt(pairs / full));
     }
     int strongest = -1;
     for (uint8_t k = BREATH_MIN_LAG; k <= BREATH_MAX_LAG; k++) {
@@ -2268,8 +2401,10 @@ private:
     haveEnergy_ = false;
     nextSampleMs_ = 0;
     misses_ = 0;
+    undecided_ = 0;
     validRun_ = 0;
     lastQuality_ = 0.0f;
+    lastBurst_ = 0;
   }
 
   void emit(TagEventType type, TagReason reason, uint32_t now, uint32_t count, float v1, float v2) {
@@ -2280,18 +2415,21 @@ private:
 
   TagEventHandler handler_ = nullptr;
   RadarFrame frame_ = {};
-  bool     frameSeen_ = false, inRange_ = false;
+  bool     frameSeen_ = false, inRange_ = false, gateOnly_ = false;
   uint32_t lastFrameMs_ = 0, lastSeenMs_ = 0;
-  bool     tracking_ = false, presence_ = false, leaving_ = false;
+  bool     tracking_ = false, presence_ = false, leaving_ = false, reacquired_ = false;
+  bool     presenceEnded_ = false;
+  uint32_t presenceEndMs_ = 0;
+  float    presenceEndCm_ = 0.0f;
   uint8_t  stillThreshold_[RADAR_GATES] = {0, 0, 40, 40, 30, 30, 20, 20, 20};   // factory defaults
-  uint32_t trackStartMs_ = 0, presenceStartMs_ = 0, trackFrames_ = 0;
+  uint32_t trackStartMs_ = 0, presenceStartMs_ = 0, trackFrames_ = 0, trackMovingFrames_ = 0;
   float    distEma_ = 0.0f, distMin_ = 0.0f, distMax_ = 0.0f, presenceCm_ = 0.0f;
   uint8_t  slots_[RADAR_SLOTS] = {};
   uint16_t slotCount_ = 0;
   uint32_t slotAbs_ = 0;
-  bool     passerBySeen_ = false;
-  uint32_t lastPasserByMs_ = 0;
-  uint32_t frames_ = 0, presences_ = 0, breathings_ = 0, rejections_ = 0;
+  bool     passerBySeen_ = false, pendingPasserBy_ = false;
+  uint32_t lastPasserByMs_ = 0, pendingPasserByMs_ = 0;
+  uint32_t frames_ = 0, presences_ = 0, breathings_ = 0, rejections_ = 0, passerBys_ = 0;
   // breathing
   float    breathBuf_[BREATH_SAMPLES] = {};
   uint16_t breathHead_ = 0, breathCount_ = 0;
@@ -2301,7 +2439,8 @@ private:
   bool     haveEnergy_ = false;
   uint32_t nextSampleMs_ = 0, lastAnalysisMs_ = 0, breathStartMs_ = 0;
   float    rates_[BREATH_CONFIRM_COUNT] = {};
-  uint8_t  validRun_ = 0, misses_ = 0;
+  uint8_t  validRun_ = 0, misses_ = 0, undecided_ = 0;
+  uint16_t lastBurst_ = 0;
   bool     breathing_ = false;
   float    breathBpm_ = 0.0f, lastQuality_ = 0.0f;
 };
@@ -2313,6 +2452,7 @@ private:
 // breath is a short puff that decays.
 static const uint8_t CO2_DWT_WINDOW = 8;
 static const uint8_t CO2_RAW_WINDOW = 12;   // 1 min of raw readings for the decay check
+static const uint8_t CO2_FLOOR_BIN  = 24;   // 2 min of readings per floor (lowest reading)
 
 enum Co2Band : uint8_t {
   CO2_BAND_NORMAL,                   // < 1000 ppm
@@ -2335,7 +2475,8 @@ struct Co2Status {
   uint32_t riseStartMs;
   float    riseStartPpm, peakPpm;
   uint8_t  band;
-  bool     puffRecent;
+  bool     puffRecent;               // a breath puff blocks the CO2 evidence now
+  bool     floorRising;              // the 2-min floor rose twice in a row: the void fills under the plumes
   uint32_t samples, accumulations, rejections, puffs;
 };
 
@@ -2374,12 +2515,16 @@ public:
     rateValid_ = false;
     riseActive_ = false;
     accumulation_ = false;
-    puffReported_ = false;
+    puffHeld_ = false;
+    blockReported_ = false;
     havePrev_ = false;
     jumpCount_ = 0;
     jumpHead_ = 0;
     rawCount_ = 0;
     rawHead_ = 0;
+    floorCount_ = 0;
+    floorSamples_ = 0;
+    floorRising_ = false;
   }
 
   void addSample(uint16_t ppm, float tC, float rh, uint32_t now) {
@@ -2397,6 +2542,7 @@ public:
     }
     // Breath puff: a jump far faster than any void can fill.
     if (havePrev_ && (float)ppm - prevPpm_ >= CO2_PUFF_JUMP_PPM) {
+      if (jumpCount_ == 0 || now - lastJumpMs_ >= CO2_PUFF_BLOCK_MS) blockReported_ = false;   // a new block
       jumpTimes_[jumpHead_] = now;
       jumpHead_ = (uint8_t)((jumpHead_ + 1) % 4);
       if (jumpCount_ < 4) jumpCount_++;
@@ -2410,6 +2556,7 @@ public:
     rawTimes_[rawHead_] = now;
     rawHead_ = (uint8_t)((rawHead_ + 1) % CO2_RAW_WINDOW);
     if (rawCount_ < CO2_RAW_WINDOW) rawCount_++;
+    updateFloor(ppm);
 
     filtered_ = kalman_.update((float)ppm);
     push(filtered_, now);
@@ -2439,6 +2586,7 @@ public:
     st.peakPpm = peakPpm_;
     st.band = band_;
     st.puffRecent = puffBlocking(now);
+    st.floorRising = floorRising_;
     st.samples = samples_;
     st.accumulations = accumulations_;
     st.rejections = rejections_;
@@ -2512,10 +2660,26 @@ private:
     return (float)((n * sxy - sx * sy) / den);
   }
 
-  // An isolated puff blocks CO2 evidence for a while; breathing that keeps
-  // puffing (three or more jumps within the window) is not blocked.
+  // The lowest reading of each 2 minutes. Breath plumes on the sensor add
+  // peaks that decay; a filling void lifts the floor underneath them.
+  void updateFloor(uint16_t ppm) {
+    if (floorSamples_ == 0 || ppm < floorMin_) floorMin_ = ppm;
+    if (++floorSamples_ < CO2_FLOOR_BIN) return;
+    floorSamples_ = 0;
+    floors_[0] = floors_[1];
+    floors_[1] = floors_[2];
+    floors_[2] = floorMin_;
+    if (floorCount_ < 3) floorCount_++;
+    floorRising_ = floorCount_ >= 3 && (float)floors_[2] - floors_[1] >= CO2_FLOOR_STEP_PPM &&
+                   (float)floors_[1] - floors_[0] >= CO2_FLOOR_STEP_PPM;
+  }
+
+  // A puff blocks CO2 evidence for a while. Not blocked: breathing that keeps
+  // puffing (three or more jumps within the window), and plumes on top of a
+  // void that keeps filling (its floor rises - a victim breathing nearby).
   bool puffBlocking(uint32_t now) const {
     if (jumpCount_ == 0 || now - lastJumpMs_ >= CO2_PUFF_BLOCK_MS) return false;
+    if (floorRising_) return false;
     uint8_t recent = 0;
     for (uint8_t i = 0; i < jumpCount_; i++) {
       if (now - jumpTimes_[i] < CO2_PUFF_WINDOW_MS) recent++;
@@ -2531,7 +2695,7 @@ private:
       riseStartMs_ = times_[0];
       riseStartPpm_ = out_[0];
       peakPpm_ = level;
-      puffReported_ = false;
+      puffHeld_ = false;
     }
     if (riseActive_ && level > peakPpm_) peakPpm_ = level;
 
@@ -2552,23 +2716,31 @@ private:
     if (!riseActive_) return;
     if (!rising) {
       const uint32_t held = now - riseStartMs_;
-      if (held >= CO2_REPORT_RISE_MS) {
+      if (held < CO2_SUSTAIN_MS) {
+        if (held >= CO2_REPORT_RISE_MS) {
+          rejections_++;
+          emit(TEV_CO2_REJECTED, TR_SHORT_RISE, now, 0, held / 1000.0f, peakPpm_ - riseStartPpm_, 0.0f);
+        }
+      } else if (!puffHeld_) {
+        // Long enough, but too small or with the readings decaying (a puff
+        // already reported needs no second message).
         rejections_++;
-        emit(TEV_CO2_REJECTED, TR_SHORT_RISE, now, 0, held / 1000.0f, peakPpm_ - riseStartPpm_, 0.0f);
+        emit(TEV_CO2_REJECTED, TR_WEAK_RISE, now, 0, held / 1000.0f, peakPpm_ - riseStartPpm_, 0.0f);
       }
       riseActive_ = false;
       return;
     }
     if (now - riseStartMs_ < CO2_SUSTAIN_MS || level - riseStartPpm_ < CO2_MIN_RISE_PPM) return;
-    if (rawSlopePerMinute() < 0.0f) return;           // readings decaying: a puff, not a filling void
     if (puffBlocking(now)) {
-      if (!puffReported_) {
-        puffReported_ = true;
+      puffHeld_ = true;
+      if (!blockReported_) {                        // once per puff block, not once per rise
+        blockReported_ = true;
         rejections_++;
         emit(TEV_CO2_REJECTED, TR_PUFF, now, 0, lastJumpPpm_, (now - lastJumpMs_) / 1000.0f, 0.0f);
       }
       return;
     }
+    if (rawSlopePerMinute() < 0.0f && !floorRising_) return;   // readings decaying: a puff, not a filling void
     accumulation_ = true;
     confirmMs_ = now;
     belowSinceMs_ = 0;
@@ -2600,7 +2772,7 @@ private:
   bool     valid_ = false, ready_ = false, rateValid_ = false;
   uint16_t ppm_ = 0;
   float    filtered_ = 0.0f, rate_ = 0.0f, tempC_ = 0.0f, rh_ = 0.0f;
-  bool     riseActive_ = false, accumulation_ = false, puffReported_ = false;
+  bool     riseActive_ = false, accumulation_ = false, puffHeld_ = false, blockReported_ = false;
   uint32_t riseStartMs_ = 0, confirmMs_ = 0, belowSinceMs_ = 0;
   float    riseStartPpm_ = 0.0f, peakPpm_ = 0.0f;
   bool     havePrev_ = false;
@@ -2611,6 +2783,9 @@ private:
   uint32_t jumpTimes_[4] = {};
   uint8_t  jumpHead_ = 0, jumpCount_ = 0;
   uint32_t lastJumpMs_ = 0;
+  uint16_t floors_[3] = {}, floorMin_ = 0;
+  uint8_t  floorCount_ = 0, floorSamples_ = 0;
+  bool     floorRising_ = false;
   uint8_t  band_ = CO2_BAND_NORMAL;
   uint32_t samples_ = 0, accumulations_ = 0, rejections_ = 0, puffs_ = 0;
 };
@@ -2635,12 +2810,15 @@ static const uint8_t LPI_BIT_IMU       = 0x08;
 
 struct FusionInputs {
   uint32_t now;
-  bool  imuValid, imuMovement, imuRotating, imuFreeFall, imuShift, imuCollapse, imuVibration;
+  bool  imuValid, imuMovement, imuRotating, imuShift, imuCollapse, imuVibration;
   float imuGyroDps;
+  uint32_t imuCollapses;             // falls (>= 80 ms free fall + impact) counted by the IMU
+  uint32_t imuPatterns, imuBodyMovements, imuTaps;   // IMU evidence counters
   bool  radarValid, radarPresence, radarBreathing, radarPasserBySeen;
   uint32_t radarLastPasserByMs;
   bool  co2Valid, co2Accumulation;
   uint32_t co2RiseStartMs;
+  float co2Level;                    // denoised ppm
 };
 
 struct FusionStatus {
@@ -2648,8 +2826,10 @@ struct FusionStatus {
   uint32_t stateRemainingMs;         // hold-off / settling time left
   uint8_t  lpi, maxLpi, components;  // components = LPI_BIT_* mask
   uint8_t  presencePts, breathingPts, co2Pts, imuPts;
-  bool     alert;
+  bool     alert, alertLatched;      // latched = held through a fall until the tag is armed again
   bool     co2Suppressed, imuStale, co2Waiting, radarSuppressed;
+  float    co2GainPpm;               // CO2 rise since the reference (arming / passer-by cleared)
+  uint32_t co2WaitMs;                // time until the rise may count (0 = only the gain is missing)
   uint32_t alerts, placements, alertSinceMs;
   bool     shiftAlert, collapseAlert;
 };
@@ -2664,11 +2844,10 @@ public:
   }
 
   void update(const FusionInputs &in) {
-    const uint32_t now = in.now;
     updateHandling(in);
     updateState(in);
     score(in);
-    updateAlert(now);
+    updateAlert(in.now);
     shift_ = in.imuShift;
     collapse_ = in.imuCollapse;
   }
@@ -2686,10 +2865,13 @@ public:
     st.co2Pts = co2Pts_;
     st.imuPts = imuPts_;
     st.alert = alert_;
+    st.alertLatched = alert_ && state_ != TAG_ARMED;
     st.co2Suppressed = co2Suppressed_;
     st.imuStale = imuStale_;
     st.co2Waiting = co2Waiting_;
     st.radarSuppressed = radarSuppressed_;
+    st.co2GainPpm = co2Gain_;
+    st.co2WaitMs = co2WaitMs_;
     st.alerts = alerts_;
     st.placements = placements_;
     st.alertSinceMs = alertSinceMs_;
@@ -2700,18 +2882,42 @@ public:
 private:
   // ---------- HANDLING (tag picked up, carried, dropped) ----------
   // Sustained rotation (> 1 s) or a fast turn means people are handling the
-  // tag. A victim's small body movement rotates the debris far less.
+  // tag; a victim's small body movement rotates the debris far less. A fall
+  // is the IMU's free fall of >= 80 ms with its impact - one low-g sample
+  // while the tag is carried is not a fall.
   void updateHandling(const FusionInputs &in) {
     const uint32_t now = in.now;
-    if (in.imuRotating) {
+    if (in.imuValid && in.imuRotating) {
       if (rotatingSinceMs_ == 0) rotatingSinceMs_ = now;
     } else {
       rotatingSinceMs_ = 0;
     }
     const bool sustained = rotatingSinceMs_ != 0 && now - rotatingSinceMs_ >= FUSION_ROTATION_MS;
-    handled_ = in.imuValid && (sustained || in.imuGyroDps >= FUSION_HANDLING_DPS || in.imuFreeFall);
+    const bool fastTurn = in.imuValid && in.imuRotating && in.imuGyroDps >= FUSION_HANDLING_DPS;
+    const bool turning = sustained || fastTurn;
+    const bool fall = in.imuValid && collapsesKnown_ && in.imuCollapses > collapsesSeen_;
+    if (in.imuValid) {
+      collapsesSeen_ = in.imuCollapses;
+      collapsesKnown_ = true;
+    }
+    if (fall) {
+      // A secondary collapse: the fall moved a resting, armed tag, or came
+      // within seconds of a brief jolt that started its own tumble. A drop
+      // while people handle the tag (sustained rotation first), or during
+      // the hold-off, is a re-placement.
+      lastFallMs_ = now;
+      const uint8_t from = state_ == TAG_PLACING ? placingFrom_ : state_;
+      const bool ownTumble = state_ != TAG_PLACING ||
+                             (!placingByRotation_ && Elapsed::ms(now, stateSinceMs_) <= FUSION_FALL_LINK_MS);
+      fell_ = (from == TAG_ARMED || from == TAG_SETTLING) && ownTumble;
+    } else if (state_ != TAG_PLACING) {
+      fell_ = false;
+    } else if (fell_ && turning && (int32_t)(rotatingSinceMs_ - lastFallMs_) > 0) {
+      fell_ = false;                   // picked up after the fall
+    }
+    handled_ = in.imuValid && (turning || fall);
+    handledByRotation_ = in.imuValid && sustained;
     if (handled_) lastHandledMs_ = now;
-    if (in.imuFreeFall) lastFallMs_ = now;
   }
 
   void updateState(const FusionInputs &in) {
@@ -2723,11 +2929,7 @@ private:
         if (in.imuValid || now - startMs_ >= FUSION_NO_IMU_MS) enter(TAG_HOLD_OFF, now);
         break;
       case TAG_PLACING:
-        if (now - lastHandledMs_ >= FUSION_STILL_MS) {
-          const bool fell = lastFallMs_ != 0 && now - lastFallMs_ < FUSION_STILL_MS + 5000UL &&
-                            lastFallMs_ >= stateSinceMs_;
-          enter(fell ? TAG_SETTLING : TAG_HOLD_OFF, now);
-        }
+        if (now - lastHandledMs_ >= FUSION_STILL_MS) enter(fell_ ? TAG_SETTLING : TAG_HOLD_OFF, now);
         break;
       case TAG_HOLD_OFF:
         if (handled_) enter(TAG_PLACING, now);
@@ -2744,27 +2946,34 @@ private:
   }
 
   void enter(uint8_t s, uint32_t now) {
-    if (s == TAG_PLACING) placements_++;
+    if (s == TAG_PLACING) {
+      placements_++;
+      placingFrom_ = state_;
+      placingByRotation_ = handledByRotation_;
+    }
+    if (s == TAG_ARMED && state_ != TAG_SETTLING) {
+      // A new placement: evidence from before arming does not count. After a
+      // fall (secondary collapse) the tag is still in the same place, so
+      // evidence already counted - CO2 rise, IMU movement - stays counted.
+      co2ArmMs_ = now;
+      co2Counted_ = false;
+      imuFresh_ = false;
+      imuBaselinePending_ = true;
+    }
     state_ = s;
     stateSinceMs_ = now;
-    if (s == TAG_ARMED) {
-      armedMs_ = now;
-      imuStale_ = true;               // a movement flag already on started before arming
-      co2Reported_ = false;
-    }
     float seconds = 0.0f;
     if (s == TAG_HOLD_OFF) seconds = FUSION_HOLDOFF_MS / 1000.0f;
     if (s == TAG_SETTLING) seconds = FUSION_SETTLE_MS / 1000.0f;
-    emit(TEV_TAG_STATE, TR_NONE, now, s, seconds);
+    emit(TEV_TAG_STATE, TR_NONE, now, s, seconds, 0.0f);
   }
 
   void score(const FusionInputs &in) {
-    const uint32_t now = in.now;
     presencePts_ = breathingPts_ = co2Pts_ = imuPts_ = 0;
-    co2Suppressed_ = false;
-    co2Waiting_ = false;
-    radarSuppressed_ = false;
-    if (!in.imuMovement) imuStale_ = false;
+    co2Suppressed_ = co2Waiting_ = radarSuppressed_ = imuStale_ = false;
+    co2Gain_ = 0.0f;
+    co2WaitMs_ = 0;
+    followCo2Reference(in);
     if (state_ != TAG_ARMED) {
       lpi_ = 0;
       components_ = 0;
@@ -2777,32 +2986,101 @@ private:
       presencePts_ = LPI_RADAR_PRESENCE;
       if (in.radarBreathing) breathingPts_ = LPI_RADAR_BREATHING;
     }
-    if (in.co2Valid && in.co2Accumulation) {
-      // The rise must have been sustained after arming, and not coincide
-      // with people walking past the tag (their breath).
-      const uint32_t start = (int32_t)(in.co2RiseStartMs - armedMs_) > 0 ? in.co2RiseStartMs : armedMs_;
-      const bool passerBy = in.radarPasserBySeen &&
-                            (int32_t)(in.radarLastPasserByMs - (start - FUSION_PASSERBY_MARGIN_MS)) >= 0;
-      if (passerBy) {
-        co2Suppressed_ = true;
-        if (!co2Reported_ || reportedRiseMs_ != in.co2RiseStartMs) {
-          co2Reported_ = true;
-          reportedRiseMs_ = in.co2RiseStartMs;
-          emit(TEV_FUSION_IGNORED, TR_PASSERBY, now, 0, Elapsed::ms(now, in.radarLastPasserByMs) / 1000.0f);
-        }
-      } else if (Elapsed::ms(now, start) < CO2_SUSTAIN_MS) {
-        co2Waiting_ = true;
-      } else {
-        co2Pts_ = LPI_CO2_RISE;
+    scoreCo2(in);
+    // IMU movement counts once the IMU confirms something after arming (a tap
+    // pattern, a body movement, or a pattern's worth of knocks). A flag held
+    // from knocks before arming - rescuers testing the tag - does not.
+    if (in.imuValid) {
+      if (imuBaselinePending_) {
+        imuBaselinePending_ = false;
+        imuPatterns0_ = in.imuPatterns;
+        imuBody0_ = in.imuBodyMovements;
+        imuTaps0_ = in.imuTaps;
+      }
+      if (in.imuPatterns != imuPatterns0_ || in.imuBodyMovements != imuBody0_ ||
+          (in.imuTaps > imuTaps0_ && in.imuTaps - imuTaps0_ >= TAP_PATTERN_COUNT)) {
+        imuFresh_ = true;
+      }
+      if (in.imuMovement) {
+        if (imuFresh_) imuPts_ = LPI_IMU_MOVEMENT;
+        else imuStale_ = true;
       }
     }
-    if (in.imuValid && in.imuMovement && !imuStale_) imuPts_ = LPI_IMU_MOVEMENT;
 
     uint16_t sum = presencePts_ + breathingPts_ + co2Pts_ + imuPts_;
     lpi_ = sum > 100 ? 100 : (uint8_t)sum;
     if (lpi_ > maxLpi_) maxLpi_ = lpi_;
     components_ = (presencePts_ ? LPI_BIT_PRESENCE : 0) | (breathingPts_ ? LPI_BIT_BREATHING : 0) |
                   (co2Pts_ ? LPI_BIT_CO2 : 0) | (imuPts_ ? LPI_BIT_IMU : 0);
+  }
+
+  // ---------- CO2 ----------
+  // A CO2 rise counts once it has gone on for CO2_SUSTAIN_MS, and added
+  // CO2_MIN_RISE_PPM, after the later of: arming, and the moment the breath of
+  // people seen passing the tag has cleared (FUSION_PASSERBY_MARGIN_MS after
+  // them). CO2 left by the rescuers, or a passer-by's breath, therefore never
+  // counts by itself, while a victim's keeps rising. Once counted, the rise
+  // stays counted for the whole accumulation; later passers-by cannot undo it.
+  void followCo2Reference(const FusionInputs &in) {
+    const uint32_t now = in.now;
+    if (in.radarPasserBySeen && (!markSeen_ || (int32_t)(in.radarLastPasserByMs - lastMarkMs_) > 0)) {
+      markSeen_ = true;
+      lastMarkMs_ = in.radarLastPasserByMs;
+    }
+    uint32_t ref = co2ArmMs_;
+    co2RefByPasser_ = false;
+    if (markSeen_ && (int32_t)(lastMarkMs_ + FUSION_PASSERBY_MARGIN_MS - ref) > 0) {
+      ref = lastMarkMs_ + FUSION_PASSERBY_MARGIN_MS;
+      co2RefByPasser_ = true;
+    }
+    if (!co2RefKnown_ || ref != co2RefMs_) {
+      co2RefKnown_ = true;
+      co2RefMs_ = ref;
+      co2RefSet_ = false;
+    }
+    // The level at the reference time, taken as that time passes.
+    if (!co2RefSet_ && in.co2Valid && (int32_t)(now - co2RefMs_) >= 0) {
+      co2RefSet_ = true;
+      co2RefPpm_ = in.co2Level;
+    }
+  }
+
+  void scoreCo2(const FusionInputs &in) {
+    const uint32_t now = in.now;
+    if (!in.co2Valid || !in.co2Accumulation) return;
+    if (!co2Episode_ || in.co2RiseStartMs != co2EpisodeMs_) {   // a new accumulation
+      co2Episode_ = true;
+      co2EpisodeMs_ = in.co2RiseStartMs;
+      co2Counted_ = false;
+      co2Reported_ = false;
+    }
+    if (!co2Counted_) {
+      if ((int32_t)(in.co2RiseStartMs - co2RefMs_) >= 0) {
+        co2Counted_ = true;            // the whole rise came after the reference (checked by the detector)
+      } else if (co2RefSet_) {
+        co2Gain_ = in.co2Level - co2RefPpm_;
+        const uint32_t since = Elapsed::ms(now, co2RefMs_);
+        if (since >= CO2_SUSTAIN_MS && co2Gain_ >= CO2_MIN_RISE_PPM) co2Counted_ = true;
+        else co2WaitMs_ = since >= CO2_SUSTAIN_MS ? 0 : CO2_SUSTAIN_MS - since;
+      } else {
+        co2WaitMs_ = Elapsed::ms(co2RefMs_, now) + CO2_SUSTAIN_MS;
+      }
+    }
+    if (co2Counted_) {
+      co2Pts_ = LPI_CO2_RISE;
+      return;
+    }
+    if (co2RefByPasser_) {
+      co2Suppressed_ = true;
+      if (!co2Reported_ || reportedMarkMs_ != lastMarkMs_) {
+        co2Reported_ = true;
+        reportedMarkMs_ = lastMarkMs_;
+        emit(TEV_FUSION_IGNORED, TR_PASSERBY, now, 0, Elapsed::ms(now, lastMarkMs_) / 1000.0f,
+             Elapsed::ms(co2RefMs_, now) / 1000.0f);
+      }
+    } else {
+      co2Waiting_ = true;
+    }
   }
 
   // ---------- ALERT (with confirmation and hysteresis) ----------
@@ -2815,23 +3093,37 @@ private:
           alerts_++;
           alertSinceMs_ = now;
           belowSinceMs_ = 0;
-          emit(TEV_ALERT_ON, TR_NONE, now, lpi_, (float)components_);
+          emit(TEV_ALERT_ON, TR_NONE, now, lpi_, (float)components_, 0.0f);
         }
       } else {
         aboveSinceMs_ = 0;
       }
       return;
     }
+    if (state_ != TAG_ARMED) {
+      // A fall (secondary collapse) does not clear the alert - the victim is
+      // still there; it is judged again once the tag is armed. When people
+      // pick the tag up, the alert clears (once it is clear that the movement
+      // was not the start of a fall).
+      belowSinceMs_ = 0;
+      if (state_ == TAG_SETTLING || fell_) return;
+      if (state_ == TAG_PLACING && Elapsed::ms(now, stateSinceMs_) <= FUSION_FALL_LINK_MS) return;
+      clearAlert(now, TR_HANDLED);
+      return;
+    }
     if (lpi_ >= LPI_HOLD_THRESHOLD) {
       belowSinceMs_ = 0;
     } else {
       if (belowSinceMs_ == 0) belowSinceMs_ = now;
-      if (now - belowSinceMs_ >= FUSION_CLEAR_MS || state_ != TAG_ARMED) {
-        alert_ = false;
-        aboveSinceMs_ = 0;
-        emit(TEV_ALERT_OFF, TR_NONE, now, 0, (now - alertSinceMs_) / 1000.0f);
-      }
+      if (now - belowSinceMs_ >= FUSION_CLEAR_MS) clearAlert(now, TR_NONE);
     }
+  }
+
+  void clearAlert(uint32_t now, TagReason reason) {
+    alert_ = false;
+    aboveSinceMs_ = 0;
+    belowSinceMs_ = 0;
+    emit(TEV_ALERT_OFF, reason, now, 0, Elapsed::ms(now, alertSinceMs_) / 1000.0f, 0.0f);
   }
 
   uint32_t remaining(uint32_t now, uint32_t total) const {
@@ -2839,22 +3131,34 @@ private:
     return spent >= total ? 0 : total - spent;
   }
 
-  void emit(TagEventType type, TagReason reason, uint32_t now, uint32_t count, float v1) {
+  void emit(TagEventType type, TagReason reason, uint32_t now, uint32_t count, float v1, float v2) {
     if (!handler_) return;
-    const TagEvent ev = {type, reason, now, count, v1, 0.0f, 0.0f};
+    const TagEvent ev = {type, reason, now, count, v1, v2, 0.0f};
     handler_(ev);
   }
 
   TagEventHandler handler_ = nullptr;
-  uint8_t  state_ = TAG_STARTING;
-  uint32_t startMs_ = 0, stateSinceMs_ = 0, armedMs_ = 0;
+  uint8_t  state_ = TAG_STARTING, placingFrom_ = TAG_STARTING;
+  uint32_t startMs_ = 0, stateSinceMs_ = 0;
+  // handling
   uint32_t rotatingSinceMs_ = 0, lastHandledMs_ = 0, lastFallMs_ = 0;
-  bool     handled_ = false;
+  uint32_t collapsesSeen_ = 0;
+  bool     collapsesKnown_ = false, handled_ = false, handledByRotation_ = false;
+  bool     placingByRotation_ = false, fell_ = false;
+  // score
   uint8_t  lpi_ = 0, maxLpi_ = 0, components_ = 0;
   uint8_t  presencePts_ = 0, breathingPts_ = 0, co2Pts_ = 0, imuPts_ = 0;
-  bool     co2Suppressed_ = false, co2Reported_ = false, imuStale_ = false, co2Waiting_ = false;
-  bool     radarSuppressed_ = false;
-  uint32_t reportedRiseMs_ = 0;
+  bool     co2Suppressed_ = false, imuStale_ = false, co2Waiting_ = false, radarSuppressed_ = false;
+  // CO2 reference and accumulation episode
+  uint32_t co2ArmMs_ = 0, co2RefMs_ = 0, co2EpisodeMs_ = 0, lastMarkMs_ = 0, reportedMarkMs_ = 0;
+  uint32_t co2WaitMs_ = 0;
+  float    co2RefPpm_ = 0.0f, co2Gain_ = 0.0f;
+  bool     markSeen_ = false, co2RefKnown_ = false, co2RefSet_ = false, co2RefByPasser_ = false;
+  bool     co2Episode_ = false, co2Counted_ = false, co2Reported_ = false;
+  // IMU evidence after arming
+  uint32_t imuPatterns0_ = 0, imuBody0_ = 0, imuTaps0_ = 0;
+  bool     imuFresh_ = false, imuBaselinePending_ = true;
+  // alert
   bool     alert_ = false;
   uint32_t aboveSinceMs_ = 0, belowSinceMs_ = 0, alertSinceMs_ = 0;
   uint32_t alerts_ = 0, placements_ = 0;
@@ -3158,6 +3462,9 @@ enum ScenarioId : uint8_t {
   SC_TAPPING, SC_FAST_KNOCKING, SC_VIBRATION, SC_FULL_VICTIM, SC_SAFETY, SC_RADAR_FAULT
 };
 
+static const uint8_t NEED_RADAR = 0x01;   // the scenario needs a responding radar
+static const uint8_t NEED_CO2   = 0x02;   // ... a running, warmed-up CO2 sensor
+
 struct ScenarioDef {
   const char *key;
   const char *title;
@@ -3165,12 +3472,13 @@ struct ScenarioDef {
   const char *expected;
   uint32_t    durationMs;
   bool        needsArmed;
+  uint8_t     needs;                  // NEED_* sensors besides the IMU
 };
 
 struct TestCounters {
   uint32_t taps, patterns, withdrawn, body, vibration, shifts, collapses, imuFaults, imuRecoveries;
   uint32_t presences, breathings, radarRejections, radarFaults, radarRecoveries;
-  uint32_t co2Rises, co2Rejections, co2Faults, co2Recoveries;
+  uint32_t co2Rises, co2Rejections, co2Jumps, co2Faults, co2Recoveries;
   uint32_t alerts, placements;
 };
 
@@ -3182,49 +3490,54 @@ struct TestContext {
   bool         windowClosed;
   TestCounters start;
   uint8_t      maxLpi;
-  uint32_t     armed, holdOffs, passerBy, puffs, co2Ignored;
+  uint32_t     armed, holdOffs, settlings, passerBy, puffs, co2Ignored;
   float        maxShiftDeg, fallMs, impactG, maxRate, bestBpm, presenceDist;
+  // seen in the snapshots during the window (also evidence that began before GO)
+  bool         alertSeen, co2PtsSeen, accumulationSeen, presenceSeen, breathingSeen;
+  bool         alertAtGo, co2RunningAtGo, presenceAtGo, breathingAtGo;
+  bool         sensorLost;            // a sensor the scenario needs stopped during the window
 };
 
 static const ScenarioDef SCENARIOS[SCENARIO_COUNT] = {
   {"baseline", "Baseline - empty scene (no victim)",
    "Keep everyone more than 3 m from the tag and out of the radar's view. Do not touch the tag.",
-   "No radar presence, no CO2 rise, no IMU movement, LPI stays below 75, no alert", 60000UL, true},
+   "No radar presence, no CO2 rise, no IMU movement, LPI stays below 75, no alert", 60000UL, true,
+   NEED_RADAR | NEED_CO2},
   {"placement", "Rescuer placement hold-off",
    "Pick the tag up, move it for ~5 s, put it down, stay beside it ~20 s, then walk away beyond 3 m.",
-   "Handling detected -> HOLD-OFF (60 s) -> ARMED again; no alert", 110000UL, false},
+   "Handling detected -> HOLD-OFF (60 s) -> ARMED again; no alert", 110000UL, false, 0},
   {"passer_by", "Passer-by rejection",
-   "Walk past the tag at 1-2 m without stopping, 3 times, leaving the 3 m range between passes.",
-   "Walking / transient targets rejected; no radar presence; no alert", 60000UL, true},
+   "Walk past the tag at 1-2 m without stopping, 3 times; between passes stay beyond 3 m for at least 6 s.",
+   "Walking / transient targets rejected; no radar presence; no alert", 60000UL, true, NEED_RADAR},
   {"still_person", "Still person - radar presence and breathing",
    "Sit or lie still 1-2 m in front of the radar, breathing normally, for the whole test.",
-   "Radar presence confirmed (+40); breathing rhythm reported when found (+15)", 90000UL, true},
+   "Radar presence confirmed (+40); breathing rhythm reported when found (+15)", 90000UL, true, NEED_RADAR},
   {"co2_void", "CO2 accumulation in a confined void",
-   "Put the tag in a large box / under a covered table with a person breathing normally inside "
-   "(or breathe gently towards the sensor from 20-30 cm every few seconds).",
-   "Sustained CO2 rise confirmed (+25)", 240000UL, true},
+   "Put the tag in a large box / under a covered table with a person breathing normally inside, wait until "
+   "the tag is ARMED, then start (or breathe gently towards the sensor from 20-30 cm every few seconds).",
+   "Sustained CO2 rise counted by the fusion (+25)", 240000UL, true, NEED_CO2},
   {"breath_puff", "Rescuer breath rejection",
    "Exhale ONCE strongly onto the CO2 sensor, then step back beyond 3 m and wait.",
-   "Isolated breath puff not counted: no CO2 accumulation, no alert", 120000UL, true},
+   "Isolated breath puff not counted: no CO2 accumulation, no alert", 120000UL, true, NEED_CO2},
   {"tapping", "Victim tapping (IMU)",
    "Knock firmly on the surface 15-30 cm from the tag 3-5 times, about 2 knocks per second.",
-   "Tap pattern confirmed -> IMU movement (+20)", 20000UL, true},
+   "Tap pattern confirmed -> IMU movement (+20)", 20000UL, true, 0},
   {"fast_knocking", "Fast knocking (frightened victim)",
    "Knock rapidly on the surface 15-30 cm from the tag, 5-8 knocks per second, for about 3 s.",
-   "Tap pattern confirmed, NOT classified as vibration", 20000UL, true},
+   "Tap pattern confirmed, NOT classified as vibration", 20000UL, true, 0},
   {"vibration", "Ambient vibration rejection",
    "Hold a vibrating phone (or small motor) on the surface within 10 cm of the tag for 5+ s.",
-   "Vibration detected; no tap pattern; no alert", 20000UL, true},
+   "Vibration detected; no tap pattern; no alert", 20000UL, true, 0},
   {"full_victim", "Full victim simulation (VICTIM ALERT)",
-   "A person lies still within 1.5 m of the tag in a confined space (box / covered table), breathing "
-   "normally, and knocks 3-5 times every ~20 s.",
-   "LPI >= 75 for 3 s -> VICTIM ALERT", 300000UL, true},
+   "A person gets into place BEFORE the tag is placed: lies still within 1.5 m in a confined space (box / "
+   "covered table), breathing normally; once the tag is ARMED start the test, then knock 3-5 times every ~20 s.",
+   "LPI >= 75 for 3 s -> VICTIM ALERT", 300000UL, true, NEED_RADAR},
   {"safety", "Structural shift / secondary collapse",
    "Tilt the base plate 10-15 deg and leave it, OR drop the tag 20-30 cm onto a cushion.",
-   "Shift or collapse safety alert; no victim alert", 30000UL, true},
+   "Shift or collapse safety alert; no victim alert", 30000UL, true, 0},
   {"radar_fault", "Radar fault and auto-recovery",
    "Disconnect the radar TX wire (GPIO 18) for ~5 s, then reconnect it.",
-   "Radar fault detected and recovered; IMU and CO2 keep running", 40000UL, false}
+   "Radar fault detected and recovered; IMU and CO2 keep running", 40000UL, false, NEED_RADAR}
 };
 
 static ImuDetector       g_detector;
@@ -3255,7 +3568,7 @@ static volatile bool     g_radarReconfigure = false;
 static uint8_t           g_mpuAddr = MPU_ADDR_LOW;
 static uint8_t           g_whoAmI = 0;
 static TestContext       g_test;
-static uint8_t           g_results[SCENARIO_COUNT];   // 0 = not run, 1 = pass, 2 = fail
+static uint8_t           g_results[SCENARIO_COUNT];   // 0 = not run, 1 = pass, 2 = fail, 3 = invalid
 static uint32_t          g_lastReportMs = 0;
 static uint32_t          g_reportNo = 0;
 static uint32_t          g_infoLastMs = 0;
@@ -3265,6 +3578,7 @@ static bool              g_gateView = false;
 static char              g_cmdBuf[16];
 static uint8_t           g_cmdLen = 0;
 static uint32_t          g_cmdLastMs = 0;
+static bool              g_cmdEol = false;   // the terminal sends a line ending with Enter
 
 // ================= EVENTS =================
 static void postImuEvent(ImuEventType type, uint32_t now, uint32_t count, float v1, float v2) {
@@ -4067,11 +4381,14 @@ static void runFusion(uint32_t now) {
   in.imuValid      = is.state == SENSOR_RUNNING;
   in.imuMovement   = in.imuValid && st.movementFlag;
   in.imuRotating   = in.imuValid && st.rotating;
-  in.imuFreeFall   = in.imuValid && st.freeFall;
   in.imuShift      = in.imuValid && st.shiftFlag;
   in.imuCollapse   = in.imuValid && st.collapseFlag;
   in.imuVibration  = in.imuValid && st.vibration;
   in.imuGyroDps    = in.imuValid ? sqrtf(st.gx * st.gx + st.gy * st.gy + st.gz * st.gz) : 0.0f;
+  in.imuCollapses  = st.collapses;
+  in.imuPatterns   = st.patterns;
+  in.imuBodyMovements = st.bodyMovements;
+  in.imuTaps       = st.taps;
   in.radarValid    = rs.health.responding;
   in.radarPresence = rs.health.responding && rs.status.presence;
   in.radarBreathing = rs.health.responding && rs.status.breathing;
@@ -4080,6 +4397,7 @@ static void runFusion(uint32_t now) {
   in.co2Valid        = cs.running && cs.status.ready;
   in.co2Accumulation = cs.status.accumulation;
   in.co2RiseStartMs  = cs.status.riseStartMs;
+  in.co2Level        = cs.status.denoised;
   g_fusion.update(in);
 }
 
@@ -4529,6 +4847,14 @@ static const char *radarTargetText(uint8_t target) {
   }
 }
 
+// What the radar's presence rests on: the chip's target, the per-gate
+// energies only, or the hold after the return faded.
+static const char *presenceText(const RadarStatus &r) {
+  if (r.presenceHeld) return "held";
+  if (r.fromGates) return "stationary (gate energy)";
+  return radarTargetText(r.target);
+}
+
 static void componentsText(uint8_t mask, char *out, size_t size) {
   out[0] = '\0';
   if (mask & LPI_BIT_PRESENCE)  strlcat(out, "radar presence + ", size);
@@ -4573,8 +4899,9 @@ static void printTagEvent(const TagEvent &ev) {
       Serial.println("[RECOVERY] Radar reporting again - re-configuring");
       break;
     case TEV_PRESENCE_ON:
-      Serial.printf("[RADAR] PRESENCE CONFIRMED: %s target at %.2f m, stable for %.0f s -> LPI +%u\n",
-                    radarTargetText((uint8_t)ev.count), ev.value1, ev.value2, (unsigned)LPI_RADAR_PRESENCE);
+      Serial.printf("[RADAR] PRESENCE CONFIRMED: %s target at %.2f m, stable for %.0f s (worth LPI +%u)\n",
+                    (ev.count & 4) ? "stationary (gate energy)" : radarTargetText((uint8_t)ev.count), ev.value1,
+                    ev.value2, (unsigned)LPI_RADAR_PRESENCE);
       break;
     case TEV_PRESENCE_OFF:
       Serial.printf("[RADAR] Presence ended after %.0f s\n", ev.value1);
@@ -4599,7 +4926,7 @@ static void printTagEvent(const TagEvent &ev) {
       }
       break;
     case TEV_BREATHING_ON:
-      Serial.printf("[RADAR] BREATHING RHYTHM (experimental): %.1f /min at gate %lu (~%.2f-%.2f m), quality %.2f -> LPI +%u\n",
+      Serial.printf("[RADAR] BREATHING RHYTHM (experimental): %.1f /min at gate %lu (~%.2f-%.2f m), quality %.2f (worth LPI +%u)\n",
                     ev.value1, (unsigned long)ev.count, ev.count * RADAR_GATE_CM / 100.0f,
                     (ev.count + 1) * RADAR_GATE_CM / 100.0f, ev.value2, (unsigned)LPI_RADAR_BREATHING);
       break;
@@ -4632,7 +4959,7 @@ static void printTagEvent(const TagEvent &ev) {
                     ev.value1, (unsigned)CO2_DWT_WINDOW, (unsigned)(CO2_DWT_WINDOW * 5));
       break;
     case TEV_CO2_RISE_ON:
-      Serial.printf("[CO2] CO2 ACCUMULATION: +%.1f ppm/min sustained for %.0f s (+%.0f ppm) -> LPI +%u\n",
+      Serial.printf("[CO2] CO2 ACCUMULATION: +%.1f ppm/min sustained for %.0f s (+%.0f ppm) (worth LPI +%u)\n",
                     ev.value1, ev.value3, ev.value2, (unsigned)LPI_CO2_RISE);
       break;
     case TEV_CO2_RISE_OFF:
@@ -4642,6 +4969,9 @@ static void printTagEvent(const TagEvent &ev) {
       if (ev.reason == TR_PUFF) {
         Serial.printf("[CO2-REJECT] Breath puff on the sensor (+%.0f ppm in one reading, %.0f s ago) - "
                       "a rescuer's breath, not counted\n", ev.value1, ev.value2);
+      } else if (ev.reason == TR_WEAK_RISE) {
+        Serial.printf("[CO2-REJECT] CO2 rose for %.0f s but only by %.0f ppm, or the readings were decaying - "
+                      "not counted\n", ev.value1, ev.value2);
       } else {
         Serial.printf("[CO2-REJECT] CO2 rise lasted only %.0f s (+%.0f ppm) - needs %.0f s, not counted\n",
                       ev.value1, ev.value2, CO2_SUSTAIN_MS / 1000.0f);
@@ -4660,9 +4990,13 @@ static void printTagEvent(const TagEvent &ev) {
           Serial.printf("[FUSION] Tag placed and still - %.0f s hold-off so rescuers can step away "
                         "(type 'a' to arm now)\n", ev.value1);
           break;
-        case TAG_SETTLING:
-          Serial.printf("[FUSION] Tag fell - %.0f s settling before scoring resumes\n", ev.value1);
+        case TAG_SETTLING: {
+          FusionStatus fs;
+          readFusionSnapshot(fs);
+          Serial.printf("[FUSION] Tag fell (secondary collapse) - %.0f s settling before scoring resumes%s\n", ev.value1,
+                        fs.alert ? "; the victim alert stays active" : "");
           break;
+        }
         case TAG_ARMED:
           printDivider('=');
           Serial.println("[FUSION] TAG ARMED - victim detection active (LPI alert at 75)");
@@ -4688,12 +5022,19 @@ static void printTagEvent(const TagEvent &ev) {
       break;
     }
     case TEV_ALERT_OFF:
-      Serial.printf("[ALERT] Victim alert cleared after %.0f s (LPI below %u for %.0f s)\n", ev.value1,
-                    (unsigned)LPI_HOLD_THRESHOLD, FUSION_CLEAR_MS / 1000.0f);
+      if (ev.reason == TR_HANDLED) {
+        Serial.printf("[ALERT] Victim alert cleared after %.0f s - the tag was picked up / moved (scoring paused "
+                      "until it is placed again)\n", ev.value1);
+      } else {
+        Serial.printf("[ALERT] Victim alert cleared after %.0f s (LPI below %u for %.0f s)\n", ev.value1,
+                      (unsigned)LPI_HOLD_THRESHOLD, FUSION_CLEAR_MS / 1000.0f);
+      }
       break;
     case TEV_FUSION_IGNORED:
       if (ev.reason == TR_PASSERBY) {
-        Serial.printf("[FUSION] CO2 rise not counted: a person passed the tag %.0f s ago (their breath)\n", ev.value1);
+        Serial.printf("[FUSION] CO2 rise on hold: a person passed the tag %.0f s ago (their breath) - it counts if "
+                      "CO2 is still rising (+%.0f ppm) %.0f s from now\n", ev.value1, CO2_MIN_RISE_PPM,
+                      ev.value2 + CO2_SUSTAIN_MS / 1000.0f);
       }
       break;
   }
@@ -4736,6 +5077,8 @@ static void printReport(uint32_t now) {
   if (fs.state == TAG_ARMED) {
     Serial.printf("LIFE PROBABILITY INDEX : %u / 100 (alert at %u) | VICTIM ALERT: %s\n", (unsigned)fs.lpi,
                   (unsigned)LPI_ALERT_THRESHOLD, fs.alert ? "ACTIVE" : "NO");
+  } else if (fs.alertLatched) {
+    Serial.println("LIFE PROBABILITY INDEX : -- (tag settling after a fall) | VICTIM ALERT: ACTIVE (kept through the fall)");
   } else {
     Serial.println("LIFE PROBABILITY INDEX : -- (scoring starts when the tag is armed)");
   }
@@ -4744,7 +5087,10 @@ static void printReport(uint32_t now) {
   Serial.printf("  Radar presence  : +%-2u ", (unsigned)fs.presencePts);
   if (!radarOk) Serial.println("radar not responding");
   else if (fs.radarSuppressed) Serial.println("ignored while the tag vibrates (vibration fills every radar gate)");
-  else if (r.presence) Serial.printf("%s target at %.2f m for %.0f s\n", radarTargetText(r.target), r.trackDistM,
+  else if (r.presence && r.presenceHeld) Serial.printf("held at %.2f m - no return for %.0f s (kept up to %.0f s; a "
+                                                       "still person can fade)\n", r.trackDistM, r.heldSeconds,
+                                                       RADAR_HOLD_MS / 1000.0f);
+  else if (r.presence) Serial.printf("%s target at %.2f m for %.0f s\n", presenceText(r), r.trackDistM,
                                      r.presenceSeconds);
   else if (r.tracking) Serial.printf("target at %.2f m, confirming (%.0f / %.0f s, %.0f %% seen)\n", r.trackDistM,
                                      r.trackSeconds, RADAR_CONFIRM_MS / 1000.0f, r.duty * 100.0f);
@@ -4753,6 +5099,9 @@ static void printReport(uint32_t now) {
   Serial.printf("  Radar breathing : +%-2u ", (unsigned)fs.breathingPts);   // experimental
   if (r.breathing) Serial.printf("rhythm %.1f /min (quality %.2f, experimental)\n", r.breathBpm, r.breathQuality);
   else if (r.presence && !r.engineering) Serial.println("unavailable (radar engineering mode off)");
+  else if (r.presence && r.breathBurstPct > 0) Serial.printf("searching for a rhythm (quality %.2f, needs %.2f; movement in "
+                                                             "%u %% of the window left out)\n", r.breathQuality,
+                                                             BREATH_MIN_CORR, (unsigned)r.breathBurstPct);
   else if (r.presence) Serial.printf("searching for a rhythm (quality %.2f, needs %.2f)\n", r.breathQuality, BREATH_MIN_CORR);
   else Serial.println("needs a confirmed radar presence");
   // CO2
@@ -4760,8 +5109,14 @@ static void printReport(uint32_t now) {
   if (!cs.running) Serial.println(cs.fault ? "CO2 sensor fault" : "CO2 sensor starting");
   else if (!c.ready || !c.rateValid) Serial.println("collecting readings for the rate of rise");
   else if (fs.co2Pts) Serial.printf("%+.1f ppm/min, %.0f ppm above the start of the rise\n", c.rate, c.denoised - c.riseStartPpm);
-  else if (fs.co2Suppressed) Serial.println("rise ignored - people passed the tag (their breath)");
-  else if (fs.co2Waiting) Serial.println("rise confirmed - must continue 60 s after arming");
+  else if (fs.co2Suppressed) Serial.printf("rise on hold - people passed the tag; counts if still rising in %.0f s "
+                                           "(+%.0f of %.0f ppm)\n", fs.co2WaitMs / 1000.0f, fs.co2GainPpm,
+                                           CO2_MIN_RISE_PPM);
+  else if (fs.co2Waiting && fs.co2WaitMs) Serial.printf("rise began before arming - counts if it keeps rising for %.0f s "
+                                                       "more (+%.0f of %.0f ppm since arming)\n", fs.co2WaitMs / 1000.0f,
+                                                       fs.co2GainPpm, CO2_MIN_RISE_PPM);
+  else if (fs.co2Waiting) Serial.printf("rise began before arming - counts once it has risen %.0f ppm since arming "
+                                        "(+%.0f so far)\n", CO2_MIN_RISE_PPM, fs.co2GainPpm);
   else if (c.puffRecent) Serial.println("breath puff on the sensor - ignored for 2 min");
   else if (c.rising) Serial.printf("rising %+.1f ppm/min for %.0f s (needs %.0f s)\n", c.rate, c.risingSeconds,
                                    CO2_SUSTAIN_MS / 1000.0f);
@@ -4771,7 +5126,7 @@ static void printReport(uint32_t now) {
   if (!imuOk) Serial.println("IMU not ready");
   else if (fs.imuPts) Serial.printf("%s\n", m.tapFlag && m.bodyFlag ? "tapping + body movement" :
                                     (m.tapFlag ? "victim tapping pattern" : "slow body movement"));
-  else if (fs.imuStale) Serial.println("movement before arming ignored");
+  else if (fs.imuStale) Serial.println("movement before arming ignored (counts after a new knock pattern)");
   else if (m.tapSequence > 0) Serial.printf("knocks %u / %u\n", (unsigned)m.tapSequence, (unsigned)TAP_PATTERN_COUNT);
   else Serial.println("none");
 
@@ -4821,7 +5176,8 @@ static void printReport(uint32_t now) {
                 "\"vibration\":%s,\"structural_shift\":%s,\"collapse\":%s}\n",
                 TAG_NODE_ID, (unsigned long)g_reportNo, (unsigned long)up, tagStateText(fs.state), (unsigned)fs.lpi,
                 jsonBool(fs.alert), (unsigned)fs.presencePts, (unsigned)fs.breathingPts, (unsigned)fs.co2Pts,
-                (unsigned)fs.imuPts, jsonBool(radarOk), jsonBool(r.presence), radarTargetText(r.target),
+                (unsigned)fs.imuPts, jsonBool(radarOk), jsonBool(r.presence),
+                r.presence ? presenceText(r) : radarTargetText(r.target),
                 r.presence || r.tracking ? r.trackDistM : 0.0f, jsonBool(r.breathing), r.breathing ? r.breathBpm : 0.0f,
                 (unsigned)r.movingEnergy, (unsigned)r.stillEnergy, jsonBool(co2Ok), (unsigned)c.ppm, c.filtered,
                 c.rate, jsonBool(co2Ok && c.accumulation), c.tempC, c.rh, co2BandText(c.band), jsonBool(imuOk),
@@ -4857,6 +5213,7 @@ static TestCounters currentCounters() {
   c.radarRecoveries = rs.health.recoveries;
   c.co2Rises = cs.status.accumulations;
   c.co2Rejections = cs.status.rejections;
+  c.co2Jumps = cs.status.puffs;
   c.co2Faults = cs.faults;
   c.co2Recoveries = cs.recoveries;
   c.alerts = fs.alerts;
@@ -4882,6 +5239,7 @@ static TestCounters counterDelta(const TestCounters &a, const TestCounters &b) {
   d.radarRecoveries = a.radarRecoveries - b.radarRecoveries;
   d.co2Rises = a.co2Rises - b.co2Rises;
   d.co2Rejections = a.co2Rejections - b.co2Rejections;
+  d.co2Jumps = a.co2Jumps - b.co2Jumps;
   d.co2Faults = a.co2Faults - b.co2Faults;
   d.co2Recoveries = a.co2Recoveries - b.co2Recoveries;
   d.alerts = a.alerts - b.alerts;
@@ -4889,24 +5247,73 @@ static TestCounters counterDelta(const TestCounters &a, const TestCounters &b) {
   return d;
 }
 
-static bool evaluateScenario(uint8_t scenario, const TestCounters &d, uint32_t patterns, bool presenceNow,
-                             bool imuOk, bool co2Ok, bool armedNow) {
-  switch (scenario) {
-    case SC_BASELINE:      return d.presences == 0 && d.co2Rises == 0 && patterns == 0 && d.body == 0 &&
-                                  d.alerts == 0 && g_test.maxLpi < LPI_ALERT_THRESHOLD;
-    case SC_PLACEMENT:     return d.placements >= 1 && g_test.holdOffs >= 1 && armedNow && d.alerts == 0;
-    case SC_PASSER_BY:     return d.presences == 0 && g_test.passerBy >= 1 && d.alerts == 0;
-    case SC_STILL_PERSON:  return d.presences >= 1 || presenceNow;
-    case SC_CO2_VOID:      return d.co2Rises >= 1;
-    case SC_BREATH_PUFF:   return d.co2Rises == 0 && d.alerts == 0;
-    case SC_TAPPING:       return patterns >= 1;
-    case SC_FAST_KNOCKING: return patterns >= 1 && d.vibration == 0;
-    case SC_VIBRATION:     return d.vibration >= 1 && patterns == 0 && d.alerts == 0;
-    case SC_FULL_VICTIM:   return d.alerts >= 1;
-    case SC_SAFETY:        return (d.shifts + d.collapses) >= 1 && d.alerts == 0;
-    case SC_RADAR_FAULT:   return d.radarFaults >= 1 && d.radarRecoveries >= 1 && imuOk && co2Ok;
-    default:               return false;
+static const char *resultText(uint8_t r) {
+  return r == 1 ? "PASS" : (r == 2 ? "FAIL" : (r == 3 ? "INVALID" : "NOT RUN"));
+}
+
+// 1 = pass, 2 = fail, 3 = invalid: the sensors (or the action) did not allow a
+// judgement, *why says what to fix.
+static uint8_t evaluateScenario(uint8_t scenario, const TestCounters &d, uint32_t patterns, bool imuOk, bool radarOk,
+                                bool co2Ok, bool co2Running, bool armedNow, bool co2AccNow, uint8_t lpiNow,
+                                const char **why) {
+  const ScenarioDef &sc = SCENARIOS[scenario];
+  *why = "";
+  if (!imuOk) {
+    *why = "the IMU stopped during the test";
+    return 3;
   }
+  if (g_test.sensorLost || ((sc.needs & NEED_RADAR) && !radarOk && scenario != SC_RADAR_FAULT) ||
+      ((sc.needs & NEED_CO2) && !co2Ok)) {
+    *why = "a sensor this test needs stopped responding during the test";
+    return 3;
+  }
+  bool pass = false;
+  switch (scenario) {
+    case SC_BASELINE:
+      pass = d.presences == 0 && !g_test.presenceSeen && d.co2Rises == 0 && !g_test.accumulationSeen && !co2AccNow &&
+             patterns == 0 && d.body == 0 && d.alerts == 0 && g_test.maxLpi < LPI_ALERT_THRESHOLD && lpiNow == 0;
+      break;
+    case SC_PLACEMENT:
+      pass = d.placements >= 1 && g_test.holdOffs >= 1 && armedNow && d.alerts == 0;
+      break;
+    case SC_PASSER_BY:
+      pass = d.presences == 0 && !g_test.presenceSeen && g_test.passerBy >= 1 && d.alerts == 0;
+      break;
+    case SC_STILL_PERSON:
+      pass = d.presences >= 1 || g_test.presenceSeen;
+      break;
+    case SC_CO2_VOID:
+      pass = g_test.co2PtsSeen;
+      break;
+    case SC_BREATH_PUFF:
+      if (d.co2Jumps == 0 && d.co2Rejections == 0 && g_test.maxRate < CO2_RATE_THRESHOLD) {
+        *why = "no breath puff reached the CO2 sensor - exhale onto it from 2-5 cm";
+        return 3;
+      }
+      pass = d.co2Rises == 0 && !g_test.co2PtsSeen && d.alerts == 0;
+      break;
+    case SC_TAPPING:
+      pass = patterns >= 1;
+      break;
+    case SC_FAST_KNOCKING:
+      pass = patterns >= 1 && d.vibration == 0;
+      break;
+    case SC_VIBRATION:
+      pass = d.vibration >= 1 && patterns == 0 && d.alerts == 0;
+      break;
+    case SC_FULL_VICTIM:
+      pass = d.alerts >= 1 || g_test.alertSeen;
+      break;
+    case SC_SAFETY:
+      pass = (d.shifts + d.collapses) >= 1 && d.alerts == 0;
+      break;
+    case SC_RADAR_FAULT:
+      pass = d.radarFaults >= 1 && d.radarRecoveries >= 1 && (co2Running || !g_test.co2RunningAtGo);
+      break;
+    default:
+      break;
+  }
+  return pass ? 1 : 2;
 }
 
 static void printHelp() {
@@ -4928,17 +5335,19 @@ static void printHelp() {
 }
 
 static void printSummary() {
-  uint8_t passed = 0;
+  uint8_t passed = 0, invalid = 0;
   printDivider('=');
   Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core v1.0)\n", TAG_NODE_ID);
   printDivider('-');
   for (uint8_t i = 0; i < SCENARIO_COUNT; i++) {
-    const char *result = g_results[i] == 1 ? "PASS" : (g_results[i] == 2 ? "FAIL" : "NOT RUN");
     if (g_results[i] == 1) passed++;
-    Serial.printf(" T%-2u %-46s : %s\n", (unsigned)(i + 1), SCENARIOS[i].title, result);
+    if (g_results[i] == 3) invalid++;
+    Serial.printf(" T%-2u %-46s : %s\n", (unsigned)(i + 1), SCENARIOS[i].title, resultText(g_results[i]));
   }
   printDivider('-');
-  Serial.printf(" Passed %u / %u\n", (unsigned)passed, (unsigned)SCENARIO_COUNT);
+  Serial.printf(" Passed %u / %u", (unsigned)passed, (unsigned)SCENARIO_COUNT);
+  if (invalid) Serial.printf(" (%u invalid - repeat them with the sensors ready)", (unsigned)invalid);
+  Serial.println();
   printDivider('=');
 }
 
@@ -4948,9 +5357,11 @@ static void startTest(uint8_t index) {
     return;
   }
   ImuSnapshot is;
+  Co2Snapshot cs;
   RadarSnapshot rs;
   FusionStatus fs;
   readImuSnapshot(is);
+  readCo2Snapshot(cs);
   readRadarSnapshot(rs);
   readFusionSnapshot(fs);
   const ScenarioDef &sc = SCENARIOS[index];
@@ -4959,9 +5370,26 @@ static void startTest(uint8_t index) {
     Serial.println("[TEST] IMU not ready - wait until the IMU line of the report shows STATIC.");
     return;
   }
+  if ((sc.needs & NEED_RADAR) && !rs.health.responding) {
+    Serial.printf("[TEST] Radar not responding - test %u needs it (check the wiring; wait for '[INIT] Radar configured').\n",
+                  (unsigned)(index + 1));
+    return;
+  }
+  if ((sc.needs & NEED_CO2) && !(cs.running && cs.status.ready)) {
+    Serial.printf("[TEST] CO2 sensor not ready (%s) - test %u needs it.\n",
+                  cs.running ? "warming up" : (cs.fault ? "sensor fault" : "starting"), (unsigned)(index + 1));
+    return;
+  }
   if (sc.needsArmed && fs.state != TAG_ARMED) {
-    Serial.printf("[TEST] Tag not armed yet (%s, %lu s left) - wait, or type 'a' to arm now.\n",
-                  tagStateText(fs.state), (unsigned long)((fs.stateRemainingMs + 999UL) / 1000UL));
+    if (fs.state == TAG_HOLD_OFF || fs.state == TAG_SETTLING) {
+      Serial.printf("[TEST] Tag not armed yet (%s, %lu s left) - wait, or type 'a' to arm now.\n",
+                    tagStateText(fs.state), (unsigned long)((fs.stateRemainingMs + 999UL) / 1000UL));
+    } else if (fs.state == TAG_PLACING) {
+      Serial.println("[TEST] Tag is being handled - put it down and keep it still, then wait for the hold-off "
+                     "(or type 'a').");
+    } else {
+      Serial.println("[TEST] Tag starting - wait until the IMU has calibrated.");
+    }
     return;
   }
   if (index != SC_PLACEMENT && (m.rotating || m.freeFall || m.tapSequence > 0 || m.bodyEpisodeActive)) {
@@ -4975,7 +5403,17 @@ static void startTest(uint8_t index) {
     return;
   }
   if ((index == SC_BASELINE || index == SC_PASSER_BY) && (rs.status.presence || rs.status.tracking)) {
-    Serial.printf("[TEST] Radar sees a target within %.1f m - clear the area first.\n", RADAR_RANGE_CM / 100.0f);
+    if (rs.status.presence && rs.status.presenceHeld) {
+      Serial.printf("[TEST] Radar presence still held (kept up to %.0f s after the last return, %.0f s so far) - "
+                    "keep the area clear and wait.\n", RADAR_HOLD_MS / 1000.0f, rs.status.heldSeconds);
+    } else {
+      Serial.printf("[TEST] Radar sees a target within %.1f m - clear the area first.\n", RADAR_RANGE_CM / 100.0f);
+    }
+    return;
+  }
+  if ((index == SC_BASELINE || index == SC_BREATH_PUFF) && cs.status.accumulation) {
+    Serial.println("[TEST] CO2 accumulation from an earlier test is still active - air the area and wait until "
+                   "'CO2 rise' shows stable.");
     return;
   }
   if (fs.alert && index != SC_FULL_VICTIM && index != SC_STILL_PERSON && index != SC_CO2_VOID) {
@@ -5009,53 +5447,97 @@ static void finishTest() {
   const TestCounters d = counterDelta(currentCounters(), g_test.start);
   const uint32_t patterns = d.patterns > d.withdrawn ? d.patterns - d.withdrawn : 0;
   const uint8_t index = g_test.scenario;
-  const bool imuOk = is.state == SENSOR_RUNNING;
-  const bool co2Ok = cs.running;
-  const bool pass = evaluateScenario(index, d, patterns, rs.status.presence, imuOk, co2Ok, fs.state == TAG_ARMED);
-  g_results[index] = pass ? 1 : 2;
+  const char *why = "";
+  const uint8_t result = evaluateScenario(index, d, patterns, is.state == SENSOR_RUNNING, rs.health.responding,
+                                          cs.running && cs.status.ready, cs.running, fs.state == TAG_ARMED,
+                                          cs.status.accumulation, fs.lpi, &why);
+  g_results[index] = result;
 
   printDivider('=');
-  Serial.printf(" TEST %u RESULT : %s - %s\n", (unsigned)(index + 1), pass ? "PASS" : "FAIL", SCENARIOS[index].title);
+  Serial.printf(" TEST %u RESULT : %s - %s\n", (unsigned)(index + 1), resultText(result), SCENARIOS[index].title);
+  if (result == 3) Serial.printf(" Not judged          : %s - repeat the test\n", why);
   printDivider('-');
   Serial.printf(" Expected            : %s\n", SCENARIOS[index].expected);
-  Serial.printf(" Highest LPI         : %u / 100 | victim alerts %lu\n", (unsigned)g_test.maxLpi, (unsigned long)d.alerts);
+  Serial.printf(" Highest LPI         : %u / 100 | victim alerts %lu%s\n", (unsigned)g_test.maxLpi, (unsigned long)d.alerts,
+                g_test.alertAtGo ? " (alert already active at GO)" : (g_test.alertSeen ? " (alert active)" : ""));
   Serial.printf(" Radar presence      : %lu confirmed", (unsigned long)d.presences);
+  if (g_test.presenceAtGo) Serial.print(" + held from before GO");
   if (g_test.presenceDist > 0.0f) Serial.printf(" (at %.2f m)", g_test.presenceDist);
   Serial.printf(" | rejected %lu (passer-by %lu)\n", (unsigned long)d.radarRejections, (unsigned long)g_test.passerBy);
   Serial.printf(" Breathing rhythm    : ");
-  if (d.breathings > 0 || g_test.bestBpm > 0.0f) Serial.printf("found, %.1f breaths/min\n", g_test.bestBpm);
-  else Serial.println("not found");
-  Serial.printf(" CO2 accumulation    : %lu | rejected %lu (puffs %lu, passer-by %lu) | max rate %+.1f ppm/min\n",
-                (unsigned long)d.co2Rises, (unsigned long)d.co2Rejections, (unsigned long)g_test.puffs,
-                (unsigned long)g_test.co2Ignored, g_test.maxRate);
+  if (g_test.breathingSeen || g_test.bestBpm > 0.0f) {
+    Serial.printf("found, %.1f breaths/min%s\n", g_test.bestBpm,
+                  g_test.breathingAtGo && d.breathings == 0 ? " (found before GO)" : "");
+  } else {
+    Serial.println("not found");
+  }
+  Serial.printf(" CO2 accumulation    : %lu%s | LPI points given %s | rejected %lu (puffs %lu, passer-by %lu) | "
+                "jumps %lu | max rate %+.1f ppm/min\n",
+                (unsigned long)d.co2Rises, g_test.accumulationSeen && d.co2Rises == 0 ? " (active from before GO)" : "",
+                g_test.co2PtsSeen ? "yes" : "no", (unsigned long)d.co2Rejections, (unsigned long)g_test.puffs,
+                (unsigned long)g_test.co2Ignored, (unsigned long)d.co2Jumps, g_test.maxRate);
   Serial.printf(" IMU                 : knocks %lu | tap patterns %lu | body movements %lu | vibration %lu\n",
                 (unsigned long)d.taps, (unsigned long)patterns, (unsigned long)d.body, (unsigned long)d.vibration);
   Serial.printf(" Safety              : shifts %lu (largest %.1f deg) | collapses %lu", (unsigned long)d.shifts,
                 g_test.maxShiftDeg, (unsigned long)d.collapses);
   if (d.collapses > 0) Serial.printf(" (free fall %.0f ms, impact %.2f g)", g_test.fallMs, g_test.impactG);
   Serial.println();
-  Serial.printf(" Tag state           : handled %lu | hold-offs %lu | armed %lu | now %s\n",
-                (unsigned long)d.placements, (unsigned long)g_test.holdOffs, (unsigned long)g_test.armed,
-                tagStateText(fs.state));
+  Serial.printf(" Tag state           : handled %lu | hold-offs %lu | settlings %lu | armed %lu | now %s\n",
+                (unsigned long)d.placements, (unsigned long)g_test.holdOffs, (unsigned long)g_test.settlings,
+                (unsigned long)g_test.armed, tagStateText(fs.state));
   Serial.printf(" Sensor faults       : radar %lu (recovered %lu) | CO2 %lu (recovered %lu) | IMU %lu (recovered %lu)\n",
                 (unsigned long)d.radarFaults, (unsigned long)d.radarRecoveries, (unsigned long)d.co2Faults,
                 (unsigned long)d.co2Recoveries, (unsigned long)d.imuFaults, (unsigned long)d.imuRecoveries);
   printDivider('=');
-  Serial.printf("{\"test\":%u,\"scenario\":\"%s\",\"result\":\"%s\",\"max_lpi\":%u,\"alerts\":%lu,"
-                "\"radar_presences\":%lu,\"radar_rejections\":%lu,\"passer_by\":%lu,\"breathing_bpm\":%.1f,"
-                "\"co2_rises\":%lu,\"co2_rejections\":%lu,\"co2_puffs\":%lu,\"co2_max_rate\":%.1f,"
-                "\"knocks\":%lu,\"tap_patterns\":%lu,\"body_movements\":%lu,\"vibration_events\":%lu,"
-                "\"shifts\":%lu,\"collapses\":%lu,\"placements\":%lu,\"armed\":%lu,"
+  Serial.printf("{\"test\":%u,\"scenario\":\"%s\",\"result\":\"%s\",\"max_lpi\":%u,\"alerts\":%lu,\"alert_seen\":%s,"
+                "\"radar_presences\":%lu,\"presence_seen\":%s,\"radar_rejections\":%lu,\"passer_by\":%lu,"
+                "\"breathing_bpm\":%.1f,\"co2_rises\":%lu,\"co2_points\":%s,\"co2_rejections\":%lu,\"co2_puffs\":%lu,"
+                "\"co2_jumps\":%lu,\"co2_max_rate\":%.1f,\"knocks\":%lu,\"tap_patterns\":%lu,\"body_movements\":%lu,"
+                "\"vibration_events\":%lu,\"shifts\":%lu,\"collapses\":%lu,\"placements\":%lu,\"armed\":%lu,"
                 "\"radar_faults\":%lu,\"radar_recoveries\":%lu,\"co2_faults\":%lu,\"imu_faults\":%lu}\n",
-                (unsigned)(index + 1), SCENARIOS[index].key, pass ? "PASS" : "FAIL", (unsigned)g_test.maxLpi,
-                (unsigned long)d.alerts, (unsigned long)d.presences, (unsigned long)d.radarRejections,
-                (unsigned long)g_test.passerBy, g_test.bestBpm, (unsigned long)d.co2Rises,
-                (unsigned long)d.co2Rejections, (unsigned long)g_test.puffs, g_test.maxRate, (unsigned long)d.taps,
+                (unsigned)(index + 1), SCENARIOS[index].key, resultText(result), (unsigned)g_test.maxLpi,
+                (unsigned long)d.alerts, jsonBool(g_test.alertSeen), (unsigned long)d.presences,
+                jsonBool(g_test.presenceSeen), (unsigned long)d.radarRejections, (unsigned long)g_test.passerBy,
+                g_test.bestBpm, (unsigned long)d.co2Rises, jsonBool(g_test.co2PtsSeen), (unsigned long)d.co2Rejections,
+                (unsigned long)g_test.puffs, (unsigned long)d.co2Jumps, g_test.maxRate, (unsigned long)d.taps,
                 (unsigned long)patterns, (unsigned long)d.body, (unsigned long)d.vibration, (unsigned long)d.shifts,
                 (unsigned long)d.collapses, (unsigned long)d.placements, (unsigned long)g_test.armed,
                 (unsigned long)d.radarFaults, (unsigned long)d.radarRecoveries, (unsigned long)d.co2Faults,
                 (unsigned long)d.imuFaults);
   g_test.phase = TEST_IDLE;
+}
+
+// Evidence visible in the snapshots during the window - including evidence
+// that started before GO (an alert or presence already held).
+static void sampleTestState(bool atGo) {
+  Co2Snapshot cs;
+  RadarSnapshot rs;
+  FusionStatus fs;
+  readCo2Snapshot(cs);
+  readRadarSnapshot(rs);
+  readFusionSnapshot(fs);
+  const uint8_t needs = SCENARIOS[g_test.scenario].needs;
+  if (atGo) {
+    g_test.alertAtGo = fs.alert;
+    g_test.co2RunningAtGo = cs.running;
+    g_test.presenceAtGo = rs.status.presence;
+    g_test.breathingAtGo = rs.status.breathing;
+  }
+  if (fs.lpi > g_test.maxLpi) g_test.maxLpi = fs.lpi;
+  if (fs.alert) g_test.alertSeen = true;
+  if (fs.co2Pts > 0) g_test.co2PtsSeen = true;
+  if (cs.status.accumulation) g_test.accumulationSeen = true;
+  if (cs.status.rateValid && cs.status.rate > g_test.maxRate) g_test.maxRate = cs.status.rate;
+  if (rs.status.presence) {
+    g_test.presenceSeen = true;
+    g_test.presenceDist = rs.status.trackDistM;
+  }
+  if (rs.status.breathing) {
+    g_test.breathingSeen = true;
+    g_test.bestBpm = rs.status.breathBpm;
+  }
+  if ((needs & NEED_RADAR) && !rs.health.responding && g_test.scenario != SC_RADAR_FAULT) g_test.sensorLost = true;
+  if ((needs & NEED_CO2) && !(cs.running && cs.status.ready)) g_test.sensorLost = true;
 }
 
 static void updateTest() {
@@ -5065,11 +5547,14 @@ static void updateTest() {
     if (elapsed >= TEST_COUNTDOWN_S) {
       g_test.start = currentCounters();
       g_test.maxLpi = 0;
-      g_test.armed = g_test.holdOffs = g_test.passerBy = g_test.puffs = g_test.co2Ignored = 0;
+      g_test.armed = g_test.holdOffs = g_test.settlings = g_test.passerBy = g_test.puffs = g_test.co2Ignored = 0;
       g_test.maxShiftDeg = g_test.fallMs = g_test.impactG = g_test.maxRate = 0.0f;
       g_test.bestBpm = g_test.presenceDist = 0.0f;
+      g_test.alertSeen = g_test.co2PtsSeen = g_test.accumulationSeen = false;
+      g_test.presenceSeen = g_test.breathingSeen = g_test.sensorLost = false;
       g_test.phase = TEST_RUNNING;
       g_test.phaseStartMs = now;
+      sampleTestState(true);
       Serial.printf("[TEST] GO - perform the action now (%lu s window)\n",
                     (unsigned long)(SCENARIOS[g_test.scenario].durationMs / 1000UL));
     } else if (elapsed + 1 > g_test.countdownShown) {
@@ -5077,12 +5562,7 @@ static void updateTest() {
       Serial.printf("[TEST] Starting in %lu...\n", (unsigned long)(TEST_COUNTDOWN_S - elapsed));
     }
   } else if (g_test.phase == TEST_RUNNING) {
-    FusionStatus fs;
-    readFusionSnapshot(fs);
-    if (fs.lpi > g_test.maxLpi) g_test.maxLpi = fs.lpi;
-    Co2Snapshot cs;
-    readCo2Snapshot(cs);
-    if (cs.status.rateValid && cs.status.rate > g_test.maxRate) g_test.maxRate = cs.status.rate;
+    sampleTestState(false);
     const uint32_t elapsed = Elapsed::ms(now, g_test.phaseStartMs);
     const uint32_t duration = SCENARIOS[g_test.scenario].durationMs;
     if (!g_test.windowClosed && elapsed >= duration) {
@@ -5109,7 +5589,7 @@ static void recordTagTestEvent(const TagEvent &ev) {
       g_test.presenceDist = ev.value1;
       break;
     case TEV_PRESENCE_REJECTED:
-      if (ev.reason == TR_WALKING || ev.reason == TR_TRANSIENT) g_test.passerBy++;
+      if (ev.reason == TR_WALKING || ev.reason == TR_TRANSIENT || ev.reason == TR_INTERMITTENT) g_test.passerBy++;
       break;
     case TEV_BREATHING_ON:
       g_test.bestBpm = ev.value1;
@@ -5123,6 +5603,7 @@ static void recordTagTestEvent(const TagEvent &ev) {
     case TEV_TAG_STATE:
       if (ev.count == TAG_ARMED) g_test.armed++;
       if (ev.count == TAG_HOLD_OFF) g_test.holdOffs++;
+      if (ev.count == TAG_SETTLING) g_test.settlings++;
       break;
     default:
       break;
@@ -5183,6 +5664,7 @@ static void handleSerialCommands(uint32_t now) {
     const char c = (char)Serial.read();
     g_cmdLastMs = now;
     if (c == '\r' || c == '\n') {
+      g_cmdEol = true;
       if (g_cmdLen > 0) {
         g_cmdBuf[g_cmdLen] = '\0';
         runCommand(g_cmdBuf);
@@ -5192,7 +5674,11 @@ static void handleSerialCommands(uint32_t now) {
       g_cmdBuf[g_cmdLen++] = c;
     }
   }
-  if (g_cmdLen > 0 && now - g_cmdLastMs > 400UL) {   // "No line ending" in the Serial Monitor
+  // "No line ending" in the Serial Monitor: run the command after a pause. A
+  // lone '1' may still become 10-12 in a terminal that sends each key; a
+  // terminal that sends Enter gets a long fallback only.
+  const uint32_t wait = g_cmdEol ? 3000UL : ((g_cmdLen == 1 && g_cmdBuf[0] == '1') ? 1500UL : 400UL);
+  if (g_cmdLen > 0 && now - g_cmdLastMs > wait) {
     g_cmdBuf[g_cmdLen] = '\0';
     runCommand(g_cmdBuf);
     g_cmdLen = 0;

@@ -211,6 +211,16 @@ static void breathingPerson(RadarSim &s, RadarFrame &f, double t, double cm, dou
   f.detectCm = f.stillCm;
 }
 
+// A knock: the victim's arm moves for 1.5-3 s, filling the person's gate.
+static void knockBurst(RadarSim &s, RadarFrame &f, double cm) {
+  const int g = (int)(cm / 75.0);
+  f.gateMoving[g] = clampE(85 + s.white(8));
+  if (g >= 2) f.gateStill[g] = clampE(80 + s.white(8));
+  f.target |= RADAR_MOVING;
+  f.movingCm = (uint16_t)(cm + s.white(15));
+  f.movingEnergy = f.gateMoving[g];
+}
+
 static void testRadar() {
   printf("\n=== Radar presence, passer-by and breathing ===\n");
   char d[200];
@@ -399,6 +409,82 @@ static void testRadar() {
     r.run(300, [&](double, RadarFrame &f) { emptyGates(s, f); f.gateStill[2] = clampE(34 + s.white(3)); f.gateStill[3] = clampE(32 + s.white(3)); f.target = RADAR_NONE; });
     check(countEv(TEV_PRESENCE_ON) == 0, "RAD  clutter below the radar's gate thresholds -> no presence", countEv(TEV_PRESENCE_ON) ? "presence" : "nothing");
   }
+  // Victim breathing and knocking every 15-30 s (each knock moves the arm 1.5-3 s)
+  {
+    int found = 0, total = 0, kept = 0; double worstErr = 0, worstT = 0;
+    for (double cm : {100.0, 130.0, 200.0}) for (double every : {15.0, 20.0, 30.0}) for (int seed = 0; seed < 4; seed++) {
+      g_ev.clear(); RadarSim s((unsigned)(cm * 3 + every * 11 + seed)); RadarRun r; r.det.setEventHandler(onTagEvent);
+      std::mt19937 rng(seed + 7); std::uniform_real_distribution<double> len(1.5, 3.0), off(0.0, 5.0);
+      double nextKnock = 12 + off(rng), knockEnd = 0;
+      const double bpm = 12 + 2 * seed;
+      r.run(240, [&](double t, RadarFrame &f) {
+        breathingPerson(s, f, t, cm, bpm, 6.0, 1.5);
+        if (t >= nextKnock) { knockEnd = t + len(rng); nextKnock += every; }
+        if (t < knockEnd) knockBurst(s, f, cm);
+      });
+      total++;
+      const TagEvent *b = firstEv(TEV_BREATHING_ON);
+      if (b) { found++; worstErr = fmax(worstErr, fabs(b->value1 - bpm)); worstT = fmax(worstT, b->timeMs / 1000.0); }
+      RadarStatus st; r.det.getStatus(r.t, st);
+      if (st.breathing) kept++;
+    }
+    snprintf(d, sizeof d, "breathing found %d/%d (by %.0f s, worst error %.1f /min), still held at 4 min %d/%d", found, total,
+             worstT, worstErr, kept, total);
+    check(found >= total - 1 && worstErr <= 2.5 && kept >= total - 2, "RAD  knocking victim (1-2 m, knock every 15-30 s): breathing found", d);
+  }
+  // Still target without a rhythm, with knock-like bursts: no false breathing
+  {
+    int falseBreath = 0;
+    for (int seed = 0; seed < 10; seed++) {
+      g_ev.clear(); RadarSim s(500 + seed); RadarRun r; r.det.setEventHandler(onTagEvent);
+      r.run(180, [&](double t, RadarFrame &f) {
+        breathingPerson(s, f, t, 150, 15, 0.0, 4.0);
+        if (fmod(t + seed, 20.0) < 2.0) knockBurst(s, f, 150);
+      });
+      if (countEv(TEV_BREATHING_ON)) falseBreath++;
+    }
+    snprintf(d, sizeof d, "false breathing %d/10", falseBreath);
+    check(falseBreath == 0, "RAD  still target + movement bursts, no rhythm -> no breathing", d);
+  }
+  // Passer-by marks (used by the fusion against rescuers' breath)
+  {
+    // a person walking past is marked
+    g_ev.clear(); RadarSim s(600); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(40, [&](double t, RadarFrame &f) {
+      emptyGates(s, f);
+      const double x = -350 + 100 * (t - 2), cm = sqrt(x * x + 80 * 80);
+      if (t > 2 && cm < 300) {
+        const int g = (int)(cm / 75 + 0.5);
+        f.gateMoving[g] = clampE(75 + s.white(8));
+        f.target = RADAR_MOVING; f.movingCm = (uint16_t)cm; f.movingEnergy = f.gateMoving[g]; f.detectCm = (uint16_t)cm;
+      } else f.target = RADAR_NONE;
+    });
+    RadarStatus a; r.det.getStatus(r.t, a);
+    // a volunteer crawling in from 3 m to 1.2 m and staying is not a passer-by
+    g_ev.clear(); RadarSim s2(601); RadarRun r2; r2.det.setEventHandler(onTagEvent);
+    r2.run(120, [&](double t, RadarFrame &f) {
+      if (t < 5) { emptyGates(s2, f); f.target = RADAR_NONE; return; }
+      const double cm = t < 11 ? 300 - (t - 5) * 30 : 120;         // 6 s crawl, then lies still
+      if (t < 11) {
+        emptyGates(s2, f);
+        const int g = (int)(cm / 75);
+        f.gateMoving[g] = clampE(70 + s2.white(8));
+        f.target = RADAR_MOVING; f.movingCm = (uint16_t)cm; f.movingEnergy = f.gateMoving[g]; f.detectCm = (uint16_t)cm;
+      } else {
+        breathingPerson(s2, f, t, cm, 14, 6.0, 1.5);
+      }
+    });
+    RadarStatus b; r2.det.getStatus(r2.t, b);
+    const int walk2 = countEv(TEV_PRESENCE_REJECTED, TR_WALKING);
+    // a confirmed victim shifting 1.5 m is not a passer-by
+    g_ev.clear(); RadarSim s3(602); RadarRun r3; r3.det.setEventHandler(onTagEvent);
+    r3.run(120, [&](double t, RadarFrame &f) { breathingPerson(s3, f, t, t < 60 ? 100 : (t < 64 ? 100 + (t - 60) * 37 : 250), 14, 6.0, 1.5); });
+    RadarStatus c; r3.det.getStatus(r3.t, c);
+    snprintf(d, sizeof d, "walker marked %d | crawl-in: walking %d, marked %d, presence %d | shifting victim marked %d",
+             a.passerBySeen, walk2, b.passerBySeen, b.presence, c.passerBySeen);
+    check(a.passerBySeen && b.presence && !b.passerBySeen && c.presence && !c.passerBySeen,
+          "RAD  passer-by marks: walker yes; victim crawling in or shifting no", d);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,11 +639,62 @@ static void testCo2() {
     snprintf(d, sizeof d, "accumulation %s at %.0f s", on ? "confirmed" : "NOT confirmed", on ? on->timeMs / 1000.0 : 0.0);
     check(on != nullptr, "CO2  steady breathing close to the sensor", d);
   }
+  // Victim's face near the tag: some breath plumes reach the sensor directly
+  // (one 100+ ppm jump every 30-110 s) while the void fills
+  {
+    int ok = 0, total = 0, maxPuffMsgs = 0; double worst = 0;
+    for (double every : {30.0, 45.0, 70.0, 110.0}) for (int seed = 0; seed < 4; seed++) {
+      g_ev.clear(); Co2Sim s(700 + seed + (int)every); Co2Run r; r.det.setEventHandler(onTagEvent);
+      r.run(s, 1200, [&](double t) {
+        const double base = t < 60 ? 430.0 : 430.0 + 40.0 * (t - 60) / 60.0;
+        return (t > 60 && fmod(t - 60 + seed * 7, every) < 2.0) ? 5000.0 : base;
+      });
+      total++;
+      const TagEvent *on = firstEv(TEV_CO2_RISE_ON);
+      if (on && on->timeMs <= 720000) { ok++; worst = fmax(worst, on->timeMs / 1000.0 - 60); }
+      if (countEv(TEV_CO2_REJECTED, TR_PUFF) > maxPuffMsgs) maxPuffMsgs = countEv(TEV_CO2_REJECTED, TR_PUFF);
+    }
+    snprintf(d, sizeof d, "accumulation within 11 min %d/%d (worst %.0f s), most puff messages in one run %d", ok, total, worst,
+             maxPuffMsgs);
+    check(ok == total && maxPuffMsgs <= 3, "CO2  victim plumes on the sensor (every 30-110 s) + void filling", d);
+  }
+  // A puff whose rise lasts over 60 s is reported as a puff, not as a 'short rise'
+  {
+    int wrong = 0, messages = 0;
+    for (int seed = 0; seed < 12; seed++) {
+      g_ev.clear(); Co2Sim s(100 + seed); Co2Run r; r.det.setEventHandler(onTagEvent);
+      const double peak = 2000 + 500 * seed, dur = 2 + seed % 4;
+      r.run(s, 600, [&](double t) { return (t > 120 && t < 120 + dur) ? peak : 430.0; });
+      for (const TagEvent &e : g_ev) {
+        if (e.type != TEV_CO2_REJECTED) continue;
+        messages++;
+        if (e.reason == TR_SHORT_RISE && e.value1 * 1000.0f >= CO2_SUSTAIN_MS) wrong++;
+      }
+    }
+    snprintf(d, sizeof d, "'short rise' messages for rises of 60 s or more: %d, rejection messages %d for 12 puffs", wrong, messages);
+    check(wrong == 0 && messages <= 12, "CO2  puff reported once, never as a 'short rise'", d);
+  }
+  // Two exhales onto the sensor 40 s apart (test 6 done twice) are still rejected
+  {
+    int falsePos = 0;
+    for (int seed = 0; seed < 8; seed++) {
+      g_ev.clear(); Co2Sim s(800 + seed); Co2Run r; r.det.setEventHandler(onTagEvent);
+      r.run(s, 600, [&](double t) { return ((t > 120 && t < 123) || (t > 160 && t < 163)) ? 4000.0 + 300 * seed : 430.0; });
+      falsePos += countEv(TEV_CO2_RISE_ON);
+    }
+    snprintf(d, sizeof d, "false accumulations %d / 8", falsePos);
+    check(falsePos == 0, "CO2  two exhales on the sensor 40 s apart -> not counted", d);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Fusion Core
 // ---------------------------------------------------------------------------
+static const char *tagName(uint8_t s) {
+  static const char *names[] = {"STARTING", "PLACING", "HOLD-OFF", "SETTLING", "ARMED"};
+  return s < 5 ? names[s] : "?";
+}
+
 struct FusionRun {
   FusionCore f;
   FusionInputs in = {};
@@ -583,33 +720,35 @@ static void testFusion() {
   {
     g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
     r.in.radarPresence = true; r.in.radarBreathing = true; r.in.co2Accumulation = true; r.in.co2RiseStartMs = 0;
-    r.run(59);
+    const auto rising = [](double t, FusionInputs &in) { in.co2Level = (float)(600 + 0.5 * t); };   // +30 ppm/min
+    r.run(59, rising);
     FusionStatus a = r.st();
-    r.run(2);
+    r.run(2, rising);
     FusionStatus b = r.st();
     snprintf(d, sizeof d, "state at 59 s %s/LPI %u, at 61 s %s/LPI %u", a.state == TAG_HOLD_OFF ? "HOLD-OFF" : "?", a.lpi,
              b.state == TAG_ARMED ? "ARMED" : "?", b.lpi);
     check(a.state == TAG_HOLD_OFF && a.lpi == 0 && b.state == TAG_ARMED, "FUS  power-up hold-off: nothing counts for 60 s", d);
-    r.run(70);
+    r.run(70, rising);
     FusionStatus c = r.st();
     snprintf(d, sizeof d, "LPI %u (presence %u, breathing %u, CO2 %u), alerts %u", c.lpi, c.presencePts, c.breathingPts, c.co2Pts, c.alerts);
-    check(c.lpi == 80 && c.alert && c.alerts == 1, "FUS  presence + breathing + CO2 rise = 80 -> VICTIM ALERT", d);
+    check(c.lpi == 80 && c.alert && c.alerts == 1, "FUS  presence + breathing + CO2 still rising after arming = 80 -> ALERT", d);
   }
   {
     g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
     r.run(65);
-    r.in.radarPresence = true; r.in.imuMovement = true;
+    r.in.radarPresence = true; r.in.imuMovement = true; r.in.imuPatterns = 1;   // a tap pattern after arming
     r.run(30);
     FusionStatus a = r.st();
     snprintf(d, sizeof d, "LPI %u, alert %d", a.lpi, a.alert);
     check(a.lpi == 60 && !a.alert, "FUS  presence + tapping = 60 -> no alert", d);
-    r.in.co2Accumulation = true; r.in.co2RiseStartMs = r.t;
+    const uint32_t riseStart = r.t;                                   // the rise starts after arming ...
     r.run(59);
     FusionStatus b = r.st();
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = riseStart;     // ... and the detector confirms it 60 s later
     r.run(5);
     FusionStatus c = r.st();
-    snprintf(d, sizeof d, "CO2 waiting %d (LPI %u), then LPI %u alert %d", b.co2Waiting, b.lpi, c.lpi, c.alert);
-    check(b.lpi == 60 && c.lpi == 85 && c.alert, "FUS  + CO2 rise sustained 60 s after arming -> 85, alert", d);
+    snprintf(d, sizeof d, "before the detector confirms LPI %u, after LPI %u alert %d", b.lpi, c.lpi, c.alert);
+    check(b.lpi == 60 && c.lpi == 85 && c.alert, "FUS  + CO2 rise that began after arming counts at once -> 85, alert", d);
     r.in.imuMovement = false;
     r.run(60);
     FusionStatus e = r.st();
@@ -658,8 +797,9 @@ static void testFusion() {
   {
     g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
     r.run(65);
-    r.run(1, [](double, FusionInputs &in) { in.imuFreeFall = true; in.imuRotating = true; });
-    r.in.imuFreeFall = false; r.in.imuRotating = false;
+    r.in.imuCollapses = 1;                                            // free fall + impact
+    r.run(1, [](double, FusionInputs &in) { in.imuRotating = true; });
+    r.in.imuRotating = false;
     r.run(4);
     FusionStatus a = r.st();
     r.run(16);
@@ -686,6 +826,98 @@ static void testFusion() {
     FusionStatus b = r.st();
     snprintf(d, sizeof d, "while vibrating LPI %u (suppressed %d), after LPI %u", a.lpi, a.radarSuppressed, b.lpi);
     check(a.lpi == 0 && a.radarSuppressed && b.lpi == 55, "FUS  radar not counted while the tag vibrates", d);
+  }
+  // CO2 the rescuers left in a semi-enclosed void (rise confirmed before arming,
+  // then flat) is not counted; it counts once the level keeps rising
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = 0; r.in.co2Level = 900;
+    r.run(400);
+    FusionStatus a = r.st();
+    r.run(120, [](double t, FusionInputs &in) { in.co2Level = (float)(900 + (t - 400) * 0.5); });
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "flat plateau after arming: CO2 pts %u (waiting %d); rising 2 min: CO2 pts %u", a.co2Pts, a.co2Waiting, b.co2Pts);
+    check(a.co2Pts == 0 && a.co2Waiting && b.co2Pts == LPI_CO2_RISE, "FUS  CO2 from before arming counts only if it keeps rising", d);
+  }
+  // Passer-by: the rise must continue after their breath has cleared; once
+  // counted, a later passer-by does not undo it
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    const auto rising = [](double t, FusionInputs &in) { in.co2Level = (float)(500 + t * 0.5); };
+    r.run(100, rising);
+    r.in.radarPasserBySeen = true; r.in.radarLastPasserByMs = r.t;      // passer-by at 100 s
+    r.run(30, rising);
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = 70000;          // rise from 70 s, confirmed at 130 s
+    r.run(100, rising);                                                // 230 s: mark + 90 s = 190 s, + 60 s = 250 s
+    FusionStatus a = r.st();
+    r.run(30, rising);                                                 // 260 s
+    FusionStatus b = r.st();
+    r.in.radarLastPasserByMs = r.t;                                    // another passer-by while it is counted
+    r.run(60, rising);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "at 230 s CO2 %u (suppressed %d), at 260 s %u, after a later passer-by %u", a.co2Pts, a.co2Suppressed,
+             b.co2Pts, c.co2Pts);
+    check(a.co2Pts == 0 && a.co2Suppressed && b.co2Pts == LPI_CO2_RISE && c.co2Pts == LPI_CO2_RISE,
+          "FUS  passer-by delays the CO2 rise; a later one cannot remove it", d);
+  }
+  // Victim already knocking during the hold-off and still knocking after
+  // arming (flag never drops): new patterns after arming count
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.in.imuMovement = true; r.in.imuPatterns = 3; r.in.imuTaps = 12;
+    r.run(70);
+    FusionStatus a = r.st();
+    r.in.imuPatterns = 4; r.in.imuTaps = 15;
+    r.run(1);
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "after arming IMU pts %u (stale %d); after a new pattern %u", a.imuPts, a.imuStale, b.imuPts);
+    check(a.imuPts == 0 && a.imuStale && b.imuPts == LPI_IMU_MOVEMENT, "FUS  knocking through arming: new pattern counts", d);
+  }
+  // A small drop at the end of handling is a re-placement (HOLD-OFF), not a collapse
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.run(4, [](double, FusionInputs &in) { in.imuRotating = true; in.imuGyroDps = 30; });
+    r.in.imuRotating = false; r.in.imuGyroDps = 0; r.in.imuCollapses = 1;   // dropped 4 s into the handling
+    r.run(5);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "after the put-down drop: %s", a.state == TAG_HOLD_OFF ? "HOLD-OFF" : tagName(a.state));
+    check(a.state == TAG_HOLD_OFF, "FUS  drop at the end of handling -> 60 s hold-off", d);
+  }
+  // Secondary collapse during an alert: the alert is kept through the settling
+  // and the CO2 rise already counted stays counted
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    const auto rising = [](double t, FusionInputs &in) { in.co2Level = (float)(500 + t * 0.5); };
+    r.run(65, rising);
+    r.in.radarPresence = true; r.in.radarBreathing = true; r.in.co2Accumulation = true; r.in.co2RiseStartMs = 66000;
+    r.run(10, rising);
+    FusionStatus a = r.st();
+    r.in.imuCollapses = 1;
+    r.run(1, [&](double t, FusionInputs &in) { rising(t, in); in.imuRotating = true; in.imuGyroDps = 120; });
+    r.in.imuRotating = false; r.in.imuGyroDps = 0;
+    r.run(10, rising);
+    FusionStatus b = r.st();
+    r.run(10, rising);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "alert %d LPI %u | during settling: %s alert %d (latched %d) | re-armed LPI %u alert %d, off events %d",
+             a.alert, a.lpi, tagName(b.state), b.alert, b.alertLatched, c.lpi, c.alert, countEv(TEV_ALERT_OFF));
+    check(a.alert && b.state == TAG_SETTLING && b.alert && b.alertLatched && c.state == TAG_ARMED && c.lpi == 80 && c.alert &&
+          countEv(TEV_ALERT_OFF) == 0, "FUS  secondary collapse keeps the alert; counted CO2 stays counted", d);
+  }
+  // Alert cleared when people pick the tag up, with the reason
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.radarPresence = true; r.in.radarBreathing = true; r.in.imuMovement = true; r.in.imuPatterns = 1;
+    r.run(10);
+    FusionStatus a = r.st();
+    r.run(6, [](double, FusionInputs &in) { in.imuRotating = true; in.imuGyroDps = 30; });
+    FusionStatus b = r.st();
+    const TagEvent *off = firstEv(TEV_ALERT_OFF);
+    snprintf(d, sizeof d, "alert %d, after 6 s of handling alert %d, reason %s", a.alert, b.alert,
+             off ? (off->reason == TR_HANDLED ? "handled" : "LPI low") : "none");
+    check(a.alert && !b.alert && off && off->reason == TR_HANDLED, "FUS  tag picked up -> alert cleared as 'handled'", d);
   }
   {
     g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
