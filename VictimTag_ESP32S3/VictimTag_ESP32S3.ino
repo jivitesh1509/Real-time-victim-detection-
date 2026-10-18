@@ -1747,6 +1747,7 @@ enum TagEventType : uint8_t {
   TEV_RADAR_MISSING,                 // count = attempt
   TEV_RADAR_FAULT,                   // count = fault number
   TEV_RADAR_RECOVERED,               // count = recovery number
+  TEV_RADAR_RESOLUTION,              // radar was at 0.2 m gates: set back to 0.75 m and restarted
   TEV_PRESENCE_ON,                   // v1 = distance m, v2 = seconds followed, count = 1 moving / 2 still / 3 both
   TEV_PRESENCE_OFF,                  // v1 = seconds present
   TEV_PRESENCE_REJECTED,             // reason, v1 / v2 per reason
@@ -1789,6 +1790,13 @@ struct TagEvent {
 
 typedef void (*TagEventHandler)(const TagEvent &event);
 
+// Milliseconds from t to now; 0 if t is (slightly) in the future, e.g. a
+// time stamped by another task just after `now` was read. (A class member,
+// so the Arduino IDE does not insert function prototypes up here.)
+struct Elapsed {
+  static uint32_t ms(uint32_t now, uint32_t t) { return (int32_t)(now - t) > 0 ? now - t : 0; }
+};
+
 // =============================== RADAR ENGINE ===============================
 // HLK-LD2410C 24 GHz FMCW radar. Report frames arrive about 10 times per second.
 // Gate n covers n x 0.75 m; engineering mode adds the energy of every gate.
@@ -1801,8 +1809,13 @@ static const uint16_t BREATH_HP_HALF     = (uint16_t)(5 * BREATH_FS_HZ);        
 static const uint8_t  BREATH_MIN_LAG     = (uint8_t)((60.0f * BREATH_FS_HZ) / BREATH_MAX_BPM);
 static const uint8_t  BREATH_MAX_LAG     = (uint8_t)((60.0f * BREATH_FS_HZ) / BREATH_MIN_BPM + 0.5f);
 static const uint32_t BREATH_PERIOD_MS   = 1000UL / BREATH_FS_HZ;
+// Gate i covers i x 0.75 m to (i + 1) x 0.75 m: the last gate wholly inside the range.
+static const uint8_t  RADAR_LAST_GATE    = (uint8_t)((RADAR_RANGE_CM - 1) / RADAR_GATE_CM);
+static const uint8_t  RADAR_MIN_GATE_ENERGY = 10;  // weaker gate energy is treated as empty
 
-static_assert(RADAR_MAX_GATE >= 1 && RADAR_MAX_GATE <= 8, "RADAR_MAX_GATE must be 1..8");
+static_assert(RADAR_MAX_GATE >= 2 && RADAR_MAX_GATE <= 8, "RADAR_MAX_GATE must be 2..8");
+static_assert(RADAR_LAST_GATE <= RADAR_MAX_GATE && RADAR_LAST_GATE < RADAR_GATES,
+              "RADAR_RANGE_CM must lie inside the radar's gates");
 static_assert(RADAR_SLOTS >= 20 && RADAR_SLOTS <= 250, "RADAR_CONFIRM_MS must be 2-25 s");
 static_assert(BREATH_MAX_LAG + 2 < BREATH_SAMPLES / 2, "breathing window too short for the slowest rate");
 
@@ -1857,18 +1870,20 @@ public:
   }
 
   void addFrame(const RadarFrame &f, uint32_t now) {
-    const uint32_t dt = frameSeen_ ? (now - lastFrameMs_) : 100UL;
+    uint32_t dt = frameSeen_ ? Elapsed::ms(now, lastFrameMs_) : 100UL;
+    if (dt > 1000UL) dt = 1000UL;
     frame_ = f;
     frameSeen_ = true;
     lastFrameMs_ = now;
     frames_++;
     advanceSlots(now);
 
-    const bool moving = (f.target & RADAR_MOVING) && f.movingCm <= RADAR_RANGE_CM;
-    const bool still  = (f.target & RADAR_STATIONARY) && f.stillCm <= RADAR_RANGE_CM;
+    uint16_t stillCm = 0, movingCm = 0;
+    const bool still  = (f.target & RADAR_STATIONARY) && stationaryDistance(f, stillCm) && stillCm <= RADAR_RANGE_CM;
+    const bool moving = (f.target & RADAR_MOVING) && movingDistance(f, movingCm) && movingCm <= RADAR_RANGE_CM;
     inRange_ = moving || still;
     if (inRange_) {
-      const float d = still ? (float)f.stillCm : (float)f.movingCm;
+      const float d = still ? (float)stillCm : (float)movingCm;
       markSlot();
       if (!tracking_) startTrack(d, now);
       else followTrack(d, dt, now);
@@ -1881,16 +1896,16 @@ public:
   void tick(uint32_t now) {
     advanceSlots(now);
     if (tracking_) {
-      if (now - lastSeenMs_ > RADAR_LOST_MS) {
+      if (Elapsed::ms(now, lastSeenMs_) > RADAR_LOST_MS) {
         endTrack(now);
-      } else if (!presence_ && now - trackStartMs_ >= RADAR_CONFIRM_MS) {
+      } else if (!presence_ && Elapsed::ms(now, trackStartMs_) >= RADAR_CONFIRM_MS) {
         const float duty = slotDuty();
         if (duty >= RADAR_MIN_DUTY) {
           presence_ = true;
           presenceStartMs_ = now;
           presences_++;
           emit(TEV_PRESENCE_ON, TR_NONE, now, frame_.target & RADAR_BOTH, distEma_ / 100.0f,
-               (now - trackStartMs_) / 1000.0f);
+               Elapsed::ms(now, trackStartMs_) / 1000.0f);
         }
       }
     }
@@ -1911,11 +1926,11 @@ public:
     }
     st.inRange = inRange_;
     st.tracking = tracking_;
-    st.trackSeconds = tracking_ ? (now - trackStartMs_) / 1000.0f : 0.0f;
+    st.trackSeconds = tracking_ ? Elapsed::ms(now, trackStartMs_) / 1000.0f : 0.0f;
     st.trackDistM = tracking_ ? distEma_ / 100.0f : 0.0f;
     st.duty = slotDuty();
     st.presence = presence_;
-    st.presenceSeconds = presence_ ? (now - presenceStartMs_) / 1000.0f : 0.0f;
+    st.presenceSeconds = presence_ ? Elapsed::ms(now, presenceStartMs_) / 1000.0f : 0.0f;
     st.breathing = breathing_;
     st.breathBpm = breathBpm_;
     st.breathQuality = lastQuality_;
@@ -1929,6 +1944,44 @@ public:
   }
 
 private:
+  // ---------- TARGET DISTANCE ----------
+  // Some firmware reports a stationary target with its distance field at 0
+  // (or at a value whose gate holds no energy). In engineering mode the
+  // strongest stationary gate is used instead - including gates beyond the
+  // range, so a person standing just outside it is not pulled inside by the
+  // energy that leaks into the neighbouring gate.
+  static uint8_t strongestStillGate(const RadarFrame &f) {
+    const uint8_t last = f.maxStillGate < RADAR_GATES ? f.maxStillGate : RADAR_GATES - 1;
+    uint8_t best = 0xFF;
+    for (uint8_t g = 2; g <= last; g++) {            // gates 0-1 carry no stationary energy
+      if (f.gateStill[g] >= RADAR_MIN_GATE_ENERGY && (best == 0xFF || f.gateStill[g] > f.gateStill[best])) best = g;
+    }
+    return best;
+  }
+
+  static bool stationaryDistance(const RadarFrame &f, uint16_t &cm) {
+    cm = f.stillCm;
+    if (f.engineering) {
+      const uint8_t best = strongestStillGate(f);
+      const uint8_t reported = (uint8_t)(cm / RADAR_GATE_CM);
+      const bool reportedOk = cm > 0 && reported >= 2 && reported < RADAR_GATES &&
+                              (best == 0xFF || f.gateStill[reported] * 2 >= f.gateStill[best]);
+      if (reportedOk) return true;
+      if (best != 0xFF) {
+        cm = (uint16_t)(best * RADAR_GATE_CM + RADAR_GATE_CM / 2);
+        return true;
+      }
+      return cm > 0 && cm < 2 * RADAR_GATE_CM;      // close target: gates 0-1 have no stationary energy
+    }
+    if (cm == 0) cm = f.detectCm != 0 ? f.detectCm : f.movingCm;    // basic mode: best available
+    return true;
+  }
+
+  static bool movingDistance(const RadarFrame &f, uint16_t &cm) {
+    cm = f.movingCm != 0 ? f.movingCm : f.detectCm;
+    return true;
+  }
+
   // ---------- TARGET TRACK ----------
   // A victim stays at one distance; a rescuer walks through the range or
   // passes by in a few seconds. Presence needs RADAR_CONFIRM_MS of stable,
@@ -1956,7 +2009,7 @@ private:
     if (!presence_) {
       rejections_++;
       emit(TEV_PRESENCE_REJECTED, TR_WALKING, now, 0, (distMax_ - distMin_) / 100.0f,
-           (now - trackStartMs_) / 1000.0f);
+           Elapsed::ms(now, trackStartMs_) / 1000.0f);
       startTrack(distEma_, now);       // follow it again from where it is now
     } else {
       distMin_ = distMax_ = distEma_;  // keep the confirmed presence, re-centre
@@ -1964,12 +2017,12 @@ private:
   }
 
   void endTrack(uint32_t now) {
-    const float seconds = (lastSeenMs_ - trackStartMs_) / 1000.0f;
+    const float seconds = Elapsed::ms(lastSeenMs_, trackStartMs_) / 1000.0f;
     if (presence_) {
       endPresence(now);
     } else if (trackFrames_ >= RADAR_MIN_TRACK_FRAMES) {
       rejections_++;
-      if (lastSeenMs_ - trackStartMs_ < RADAR_CONFIRM_MS) {
+      if (Elapsed::ms(lastSeenMs_, trackStartMs_) < RADAR_CONFIRM_MS) {
         markPasserBy(lastSeenMs_);
         emit(TEV_PRESENCE_REJECTED, TR_TRANSIENT, now, 0, seconds, distEma_ / 100.0f);
       } else {
@@ -1983,7 +2036,7 @@ private:
   void endPresence(uint32_t now) {
     if (breathing_) stopBreathing(now);
     presence_ = false;
-    emit(TEV_PRESENCE_OFF, TR_NONE, now, 0, (now - presenceStartMs_) / 1000.0f, 0.0f);
+    emit(TEV_PRESENCE_OFF, TR_NONE, now, 0, Elapsed::ms(now, presenceStartMs_) / 1000.0f, 0.0f);
   }
 
   void markPasserBy(uint32_t t) {
@@ -2000,6 +2053,7 @@ private:
 
   void advanceSlots(uint32_t now) {
     const uint32_t abs = now / 100UL;
+    if ((int32_t)(abs - slotAbs_) <= 0) return;      // same slot, or a slightly older time
     if (abs - slotAbs_ >= RADAR_SLOTS) {
       clearSlots(now);
       return;
@@ -2031,17 +2085,15 @@ private:
     return g <= 1 ? f.gateMoving[g] : f.gateStill[g];
   }
 
+  // The strongest gate inside the range is followed (independent of the
+  // reported distance, which some firmware leaves at 0).
   void selectBreathGate(const RadarFrame &f, uint32_t now) {
-    uint8_t maxGate = f.maxStillGate < RADAR_MAX_GATE ? f.maxStillGate : RADAR_MAX_GATE;
-    if (f.maxMovingGate < maxGate) maxGate = f.maxMovingGate;
-    if (maxGate >= RADAR_GATES) maxGate = RADAR_GATES - 1;
-    int centre = (int)(distEma_ / RADAR_GATE_CM);
-    if (centre > maxGate) centre = maxGate;
-    const int lo = centre > 0 ? centre - 1 : 0;
-    const int hi = centre < maxGate ? centre + 1 : maxGate;
-    uint8_t best = (uint8_t)lo;
-    for (int g = lo + 1; g <= hi; g++) {
-      if (gateEnergy(f, (uint8_t)g) > gateEnergy(f, best)) best = (uint8_t)g;
+    uint8_t last = RADAR_LAST_GATE;
+    if (f.maxStillGate < last) last = f.maxStillGate;
+    if (f.maxMovingGate < last) last = f.maxMovingGate;
+    uint8_t best = 0;
+    for (uint8_t g = 1; g <= last; g++) {
+      if (gateEnergy(f, g) > gateEnergy(f, best)) best = g;
     }
     if (breathGate_ == 0xFF) {
       breathGate_ = best;
@@ -2050,7 +2102,7 @@ private:
       if (gateCandidate_ != best) {
         gateCandidate_ = best;
         gateCandidateSinceMs_ = now;
-      } else if (now - gateCandidateSinceMs_ >= BREATH_GATE_HOLD_MS) {
+      } else if (Elapsed::ms(now, gateCandidateSinceMs_) >= BREATH_GATE_HOLD_MS) {
         breathGate_ = best;              // the strongest return moved: restart the window
         gateCandidate_ = 0xFF;
         breathCount_ = 0;
@@ -2077,7 +2129,7 @@ private:
       if (breathCount_ < BREATH_SAMPLES) breathCount_++;
       nextSampleMs_ += BREATH_PERIOD_MS;
     }
-    if (breathCount_ >= BREATH_SAMPLES && now - lastAnalysisMs_ >= BREATH_ANALYSIS_MS) {
+    if (breathCount_ >= BREATH_SAMPLES && Elapsed::ms(now, lastAnalysisMs_) >= BREATH_ANALYSIS_MS) {
       lastAnalysisMs_ = now;
       analyseBreath(now);
     }
@@ -2174,7 +2226,7 @@ private:
 
   void stopBreathing(uint32_t now) {
     breathing_ = false;
-    emit(TEV_BREATHING_OFF, TR_NONE, now, 0, (now - breathStartMs_) / 1000.0f, 0.0f);
+    emit(TEV_BREATHING_OFF, TR_NONE, now, 0, Elapsed::ms(now, breathStartMs_) / 1000.0f, 0.0f);
   }
 
   void breathReset() {
@@ -2280,16 +2332,20 @@ class Co2Detector {
 public:
   void setEventHandler(TagEventHandler handler) { handler_ = handler; }
 
+  // Forgets every reading (sensor fault): warm-up and both windows restart.
   void reset() {
     kalman_.reset();
     count_ = 0;
     warm_ = 0;
+    valid_ = false;
     ready_ = false;
     rateValid_ = false;
     riseActive_ = false;
     accumulation_ = false;
+    puffReported_ = false;
     havePrev_ = false;
     jumpCount_ = 0;
+    jumpHead_ = 0;
     rawCount_ = 0;
     rawHead_ = 0;
   }
@@ -2695,9 +2751,9 @@ private:
         if (!co2Reported_ || reportedRiseMs_ != in.co2RiseStartMs) {
           co2Reported_ = true;
           reportedRiseMs_ = in.co2RiseStartMs;
-          emit(TEV_FUSION_IGNORED, TR_PASSERBY, now, 0, (now - in.radarLastPasserByMs) / 1000.0f);
+          emit(TEV_FUSION_IGNORED, TR_PASSERBY, now, 0, Elapsed::ms(now, in.radarLastPasserByMs) / 1000.0f);
         }
-      } else if (now - start < CO2_SUSTAIN_MS) {
+      } else if (Elapsed::ms(now, start) < CO2_SUSTAIN_MS) {
         co2Waiting_ = true;
       } else {
         co2Pts_ = LPI_CO2_RISE;
@@ -2742,7 +2798,7 @@ private:
   }
 
   uint32_t remaining(uint32_t now, uint32_t total) const {
-    const uint32_t spent = now - stateSinceMs_;
+    const uint32_t spent = Elapsed::ms(now, stateSinceMs_);
     return spent >= total ? 0 : total - spent;
   }
 
@@ -2952,12 +3008,17 @@ static const uint16_t LD_CMD_SET_GATES      = 0x0060;
 static const uint16_t LD_CMD_READ_PARAMS    = 0x0061;
 static const uint16_t LD_CMD_ENGINEERING_ON = 0x0062;
 static const uint16_t LD_CMD_READ_FIRMWARE  = 0x00A0;
+static const uint16_t LD_CMD_RESTART        = 0x00A3;
+static const uint16_t LD_CMD_SET_RESOLUTION = 0x00AA;
+static const uint16_t LD_CMD_GET_RESOLUTION = 0x00AB;
 static const uint16_t LD_CMD_END_CONFIG     = 0x00FE;
 static const uint16_t LD_CMD_ENABLE_CONFIG  = 0x00FF;
 static const uint32_t LD_ACK_TIMEOUT_MS     = 300;
 static const uint32_t LD_CMD_GAP_MS         = 50;     // pause after each ACK (reference drivers)
 static const uint32_t LD_BOOT_MS            = 1000;   // radar start-up time
 static const uint32_t LD_SLOW_RETRY_MS      = 30000;  // after repeated configuration failures
+static const uint32_t LD_RESTART_MS         = 2000;   // radar reboot after a resolution change
+static const uint8_t  LD_MAX_ENG_ATTEMPTS   = 3;      // then stay in basic mode (presence only)
 
 static const uint32_t TEST_COUNTDOWN_S  = 3;
 static const uint32_t TEST_FINALISE_MS  = 3000;
@@ -3024,6 +3085,7 @@ struct RadarHealth {                  // owned by the radar task
   uint16_t unmannedS;
   uint8_t  movingSens[RADAR_GATES], stillSens[RADAR_GATES];
   uint32_t faults, recoveries, configAttempts, configFailures, parseErrors;
+  uint8_t  engineeringFailures;
   float    fps;
 };
 
@@ -3144,7 +3206,10 @@ static RadarSnapshot     g_radarSnap;
 static portMUX_TYPE      g_radarMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t          g_lastRadarFrameMs = 0;
 static uint32_t          g_radarFrameCount = 0;
-static FusionCore        g_fusion;
+static FusionCore        g_fusion;           // owned by the fusion task
+static FusionStatus      g_fusionSnap;
+static portMUX_TYPE      g_fusionMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     g_armRequest = false;
 static QueueHandle_t     g_imuEvents = nullptr;
 static QueueHandle_t     g_tagEvents = nullptr;
 static volatile bool     g_recalRequest = false;
@@ -3154,7 +3219,6 @@ static uint8_t           g_whoAmI = 0;
 static TestContext       g_test;
 static uint8_t           g_results[SCENARIO_COUNT];   // 0 = not run, 1 = pass, 2 = fail
 static uint32_t          g_lastReportMs = 0;
-static uint32_t          g_lastFusionMs = 0;
 static uint32_t          g_reportNo = 0;
 static uint32_t          g_infoLastMs = 0;
 static uint32_t          g_infoSuppressed = 0;
@@ -3409,6 +3473,7 @@ static void scdFault(uint32_t now) {
   if (g_scd.running) {
     g_scd.faults++;
     g_scd.fault = true;
+    g_co2.reset();                                // readings from before the outage are not reused
     postTagEvent(TEV_CO2_FAULT, now, g_scd.faults, 0.0f, 0.0f);
   }
   g_scd.running = false;
@@ -3793,6 +3858,19 @@ static bool radarConfigure(uint32_t now) {
   g_radarHealth.configAttempts++;
   if (!radarCommandRetry(LD_CMD_ENABLE_CONFIG, enable, 2, ack)) return false;
 
+  // Distance resolution: the gate maths assumes 0.75 m gates. A module left at
+  // 0.2 m (HLKRadarTool app, other firmware) is set back and restarted.
+  // Older firmware without this command simply does not answer.
+  if (radarCommand(LD_CMD_GET_RESOLUTION, nullptr, 0, ack) && ack.length >= 2 && ack.data[0] != 0x00) {
+    const uint8_t gate075[2] = {0x00, 0x00};
+    if (radarCommand(LD_CMD_SET_RESOLUTION, gate075, 2, ack)) {
+      radarCommand(LD_CMD_RESTART, nullptr, 0, ack);   // takes effect after a restart
+      postTagEvent(TEV_RADAR_RESOLUTION, now, 0, 0.0f, 0.0f);
+      g_lastRadarFrameMs = millis() + LD_RESTART_MS;  // silent while rebooting: not a fault
+      return false;
+    }
+  }
+
   bool firstTime = g_radarHealth.fwMajor == 0 && g_radarHealth.fwMinor == 0;
   if (radarCommand(LD_CMD_READ_FIRMWARE, nullptr, 0, ack) && ack.length >= 8) {
     g_radarHealth.fwMinor = ack.data[2];
@@ -3851,12 +3929,12 @@ static void radarTask(void *param) {
   uint32_t lastPublishMs = 0;
 
   for (;;) {
-    const uint32_t now = millis();
     radarPump(0xFFFF, nullptr);
+    const uint32_t now = millis();                // read after the frames were stamped
     g_radar.tick(now);
 
     // Silent radar -> fault; it is re-configured when it speaks again.
-    if (g_radarHealth.responding && now - g_lastRadarFrameMs > RADAR_TIMEOUT_MS) {
+    if (g_radarHealth.responding && Elapsed::ms(now, g_lastRadarFrameMs) > RADAR_TIMEOUT_MS) {
       g_radarHealth.responding = false;
       g_radarHealth.configured = false;
       g_radarHealth.fault = true;
@@ -3865,11 +3943,16 @@ static void radarTask(void *param) {
       postTagEvent(TEV_RADAR_FAULT, now, g_radarHealth.faults, 0.0f, 0.0f);
       nextConfigMs = now + RADAR_RETRY_MS;
     }
-    // Engineering mode is lost if the radar restarts on its own.
-    if (g_radarHealth.configured && g_radarHealth.responding && !g_radarHealth.engineering) {
+    // Engineering mode is lost if the radar restarts on its own. A radar that
+    // keeps refusing it stays in basic mode (presence still works).
+    if (g_radarHealth.engineering) g_radarHealth.engineeringFailures = 0;
+    if (g_radarHealth.configured && g_radarHealth.responding && !g_radarHealth.engineering &&
+        g_radarHealth.engineeringFailures < LD_MAX_ENG_ATTEMPTS) {
       if (basicSinceMs == 0) basicSinceMs = now;
-      if (now - basicSinceMs > 3000UL) {
+      if (Elapsed::ms(now, basicSinceMs) > 3000UL) {
+        g_radarHealth.engineeringFailures++;
         g_radarHealth.configured = false;
+        basicSinceMs = 0;
         nextConfigMs = now;
       }
     } else {
@@ -3893,8 +3976,11 @@ static void radarTask(void *param) {
       }
       const bool slow = g_radarHealth.configFailures >= 3 && g_radarHealth.responding;
       nextConfigMs = millis() + (slow ? LD_SLOW_RETRY_MS : RADAR_RETRY_MS);
-      // The radar sends no reports while it is being configured.
-      if (g_radarHealth.responding) g_lastRadarFrameMs = millis();
+      // The radar sends no reports while it is being configured; the mode is
+      // judged again from the frames that follow.
+      if (g_radarHealth.responding && Elapsed::ms(millis(), g_lastRadarFrameMs) > 0) g_lastRadarFrameMs = millis();
+      g_radarHealth.engineering = false;
+      basicSinceMs = 0;
     }
 
     if (now - fpsStartMs >= 2000UL) {
@@ -3958,6 +4044,37 @@ static void runFusion(uint32_t now) {
   g_fusion.update(in);
 }
 
+static void publishFusionSnapshot(uint32_t now) {
+  FusionStatus fs;
+  g_fusion.getStatus(now, fs);
+  portENTER_CRITICAL(&g_fusionMux);
+  g_fusionSnap = fs;
+  portEXIT_CRITICAL(&g_fusionMux);
+}
+
+static void readFusionSnapshot(FusionStatus &out) {
+  portENTER_CRITICAL(&g_fusionMux);
+  out = g_fusionSnap;
+  portEXIT_CRITICAL(&g_fusionMux);
+}
+
+// ================= FUSION CORE TASK (10 Hz) =================
+// Runs on its own so that console output can never delay an alert.
+static void fusionTask(void *param) {
+  (void)param;
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(FUSION_PERIOD_MS));
+    const uint32_t now = millis();
+    if (g_armRequest) {
+      g_armRequest = false;
+      g_fusion.armNow(now);
+    }
+    runFusion(now);
+    publishFusionSnapshot(now);
+  }
+}
+
 // Everything the uplink needs in one structure (Phase 3: LoRa packet, UWB position).
 TagPacket tagFusionPacket() {
   ImuSnapshot is;
@@ -3968,7 +4085,7 @@ TagPacket tagFusionPacket() {
   readRadarSnapshot(rs);
   const uint32_t now = millis();
   FusionStatus fs;
-  g_fusion.getStatus(now, fs);
+  readFusionSnapshot(fs);
   TagPacket p;
   p.nodeId          = TAG_NODE_ID;
   p.uptimeS         = now / 1000UL;
@@ -3982,7 +4099,7 @@ TagPacket tagFusionPacket() {
   p.targetDistM     = rs.status.trackDistM;
   p.breathBpm       = rs.status.breathing ? rs.status.breathBpm : 0.0f;
   p.co2Ok           = cs.running && cs.status.ready;
-  p.co2Rise         = cs.status.accumulation;
+  p.co2Rise         = p.co2Ok && cs.status.accumulation;
   p.co2Ppm          = cs.status.ppm;
   p.co2RatePpmMin   = cs.status.rate;
   p.tempC           = cs.status.tempC;
@@ -4006,8 +4123,11 @@ static const char *jsonBool(bool value) {
 }
 
 static void printDivider(char c) {
-  for (uint8_t i = 0; i < 60; i++) Serial.print(c);
-  Serial.println();
+  char line[62];
+  memset(line, c, 60);
+  line[60] = '\n';
+  line[61] = '\0';
+  Serial.print(line);                            // one write, not 61
 }
 
 // ================= IMU EVENT MESSAGES (MPU6050 module v2.1) =================
@@ -4391,9 +4511,14 @@ static void printTagEvent(const TagEvent &ev) {
       break;
     }
     case TEV_RADAR_CONFIGURED:
-      Serial.printf("[INIT] Radar configured: range 0-%.2f m (gates 0-%lu), engineering mode %s%s\n",
-                    RADAR_RANGE_CM / 100.0f, (unsigned long)ev.count, ev.value1 > 0.5f ? "ON" : "OFF (no breathing analysis)",
-                    ev.value2 > 0.5f ? ", range stored in the radar" : "");
+      Serial.printf("[INIT] Radar configured: gates 0-%lu, targets counted within %.2f m, engineering mode %s%s\n",
+                    (unsigned long)ev.count, RADAR_RANGE_CM / 100.0f,
+                    ev.value1 > 0.5f ? "ON" : "OFF (presence only, no breathing analysis)",
+                    ev.value2 > 0.5f ? ", gate limit stored in the radar" : "");
+      break;
+    case TEV_RADAR_RESOLUTION:
+      Serial.println("[INIT] Radar was set to 0.2 m gates - restored the 0.75 m gates this firmware expects and "
+                     "restarted the radar");
       break;
     case TEV_RADAR_MISSING:
       if (ev.count == 1 || ev.count % 10 == 0) {
@@ -4544,7 +4669,7 @@ static void printReport(uint32_t now) {
   readImuSnapshot(is);
   readCo2Snapshot(cs);
   readRadarSnapshot(rs);
-  g_fusion.getStatus(now, fs);
+  readFusionSnapshot(fs);
   const RadarStatus &r = rs.status;
   const Co2Status &c = cs.status;
   const ImuStatus &m = is.status;
@@ -4556,7 +4681,7 @@ static void printReport(uint32_t now) {
 
   printDivider('-');
   if (g_test.phase == TEST_RUNNING && !g_test.windowClosed) {
-    const uint32_t elapsed = now - g_test.phaseStartMs;
+    const uint32_t elapsed = Elapsed::ms(now, g_test.phaseStartMs);
     const uint32_t duration = SCENARIOS[g_test.scenario].durationMs;
     const uint32_t remaining = elapsed < duration ? (duration - elapsed + 999UL) / 1000UL : 0;
     Serial.printf("[TEST] Scenario %u running - %lu s remaining\n", (unsigned)(g_test.scenario + 1),
@@ -4659,7 +4784,7 @@ static void printReport(uint32_t now) {
                 (unsigned)fs.imuPts, jsonBool(radarOk), jsonBool(r.presence), radarTargetText(r.target),
                 r.presence || r.tracking ? r.trackDistM : 0.0f, jsonBool(r.breathing), r.breathing ? r.breathBpm : 0.0f,
                 (unsigned)r.movingEnergy, (unsigned)r.stillEnergy, jsonBool(co2Ok), (unsigned)c.ppm, c.filtered,
-                c.rate, jsonBool(c.accumulation), c.tempC, c.rh, co2BandText(c.band), jsonBool(imuOk),
+                c.rate, jsonBool(co2Ok && c.accumulation), c.tempC, c.rh, co2BandText(c.band), jsonBool(imuOk),
                 jsonBool(imuOk && m.movementFlag), jsonBool(imuOk && m.vibration), jsonBool(imuOk && m.shiftFlag),
                 jsonBool(imuOk && m.collapseFlag));
 }
@@ -4673,7 +4798,7 @@ static TestCounters currentCounters() {
   readImuSnapshot(is);
   readCo2Snapshot(cs);
   readRadarSnapshot(rs);
-  g_fusion.getStatus(millis(), fs);
+  readFusionSnapshot(fs);
   const ImuStatus &m = is.status;
   TestCounters c;
   c.taps = m.taps;
@@ -4787,7 +4912,7 @@ static void startTest(uint8_t index) {
   FusionStatus fs;
   readImuSnapshot(is);
   readRadarSnapshot(rs);
-  g_fusion.getStatus(millis(), fs);
+  readFusionSnapshot(fs);
   const ScenarioDef &sc = SCENARIOS[index];
   const ImuStatus &m = is.status;
   if (is.state != SENSOR_RUNNING) {
@@ -4817,6 +4942,8 @@ static void startTest(uint8_t index) {
     Serial.println("[TEST] A victim alert is still active - wait until it clears.");
     return;
   }
+  g_test.phaseStartMs = millis();                 // before the header is printed
+  g_test.countdownShown = 0;
   printDivider('=');
   Serial.printf(" VALIDATION TEST %u of %u - %s\n", (unsigned)(index + 1), (unsigned)SCENARIO_COUNT, sc.title);
   printDivider('-');
@@ -4827,8 +4954,6 @@ static void startTest(uint8_t index) {
   printDivider('=');
   g_test.phase = TEST_COUNTDOWN;
   g_test.scenario = index;
-  g_test.phaseStartMs = millis();
-  g_test.countdownShown = 0;
   g_test.windowClosed = false;
 }
 
@@ -4840,8 +4965,7 @@ static void finishTest() {
   readImuSnapshot(is);
   readCo2Snapshot(cs);
   readRadarSnapshot(rs);
-  const uint32_t now = millis();
-  g_fusion.getStatus(now, fs);
+  readFusionSnapshot(fs);
   const TestCounters d = counterDelta(currentCounters(), g_test.start);
   const uint32_t patterns = d.patterns > d.withdrawn ? d.patterns - d.withdrawn : 0;
   const uint8_t index = g_test.scenario;
@@ -4894,9 +5018,10 @@ static void finishTest() {
   g_test.phase = TEST_IDLE;
 }
 
-static void updateTest(uint32_t now) {
+static void updateTest() {
+  const uint32_t now = millis();
   if (g_test.phase == TEST_COUNTDOWN) {
-    const uint32_t elapsed = (now - g_test.phaseStartMs) / 1000UL;
+    const uint32_t elapsed = Elapsed::ms(now, g_test.phaseStartMs) / 1000UL;
     if (elapsed >= TEST_COUNTDOWN_S) {
       g_test.start = currentCounters();
       g_test.maxLpi = 0;
@@ -4913,12 +5038,12 @@ static void updateTest(uint32_t now) {
     }
   } else if (g_test.phase == TEST_RUNNING) {
     FusionStatus fs;
-    g_fusion.getStatus(now, fs);
+    readFusionSnapshot(fs);
     if (fs.lpi > g_test.maxLpi) g_test.maxLpi = fs.lpi;
     Co2Snapshot cs;
     readCo2Snapshot(cs);
     if (cs.status.rateValid && cs.status.rate > g_test.maxRate) g_test.maxRate = cs.status.rate;
-    const uint32_t elapsed = now - g_test.phaseStartMs;
+    const uint32_t elapsed = Elapsed::ms(now, g_test.phaseStartMs);
     const uint32_t duration = SCENARIOS[g_test.scenario].durationMs;
     if (!g_test.windowClosed && elapsed >= duration) {
       g_test.windowClosed = true;
@@ -4982,7 +5107,8 @@ static void runCommand(const char *cmd) {
       printSummary();
       break;
     case 'a': case 'A':
-      g_fusion.armNow(millis());
+      g_armRequest = true;
+      Serial.println("[CMD] Arm requested - skipping the hold-off");
       break;
     case 'g': case 'G':
       g_gateView = !g_gateView;
@@ -5035,7 +5161,13 @@ static void handleSerialCommands(uint32_t now) {
 
 // ================= SETUP =================
 void setup() {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  Serial.setTxBufferSize(4096);                   // native USB port: a whole report fits
+#endif
   Serial.begin(SERIAL_BAUD);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);                       // never block when no host reads the USB port
+#endif
   const uint32_t serialStart = millis();
   while (!Serial && (millis() - serialStart < 3000UL)) delay(10);
   delay(500);
@@ -5054,8 +5186,8 @@ void setup() {
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_CLOCK_HZ);
   Wire.setTimeOut(I2C_TIMEOUT_MS);
 
-  g_imuEvents = xQueueCreate(32, sizeof(ImuEvent));
-  g_tagEvents = xQueueCreate(48, sizeof(TagEvent));
+  g_imuEvents = xQueueCreate(64, sizeof(ImuEvent));
+  g_tagEvents = xQueueCreate(64, sizeof(TagEvent));
   g_detector.setEventHandler(queueImuEvent);
   g_co2.setEventHandler(queueTagEvent);
   g_radar.setEventHandler(queueTagEvent);
@@ -5063,8 +5195,10 @@ void setup() {
   publishImuSnapshot();
   publishCo2Snapshot(millis());
   publishRadarSnapshot(millis());
+  publishFusionSnapshot(millis());
   xTaskCreatePinnedToCore(i2cTask, "i2c_task", 8192, nullptr, 5, nullptr, 1);
   xTaskCreatePinnedToCore(radarTask, "radar_task", 8192, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(fusionTask, "fusion_task", 6144, nullptr, 3, nullptr, 1);
   g_lastReportMs = millis();
 }
 
@@ -5078,10 +5212,6 @@ void loop() {
     printImuEvent(iev);
     recordImuTestEvent(iev);
   }
-  if (now - g_lastFusionMs >= FUSION_PERIOD_MS) {
-    g_lastFusionMs = now;
-    runFusion(now);
-  }
   TagEvent tev;
   while (xQueueReceive(g_tagEvents, &tev, 0) == pdTRUE) {
     printTagEvent(tev);
@@ -5091,6 +5221,6 @@ void loop() {
     g_lastReportMs = now;
     printReport(now);
   }
-  updateTest(now);
+  updateTest();
   delay(5);
 }

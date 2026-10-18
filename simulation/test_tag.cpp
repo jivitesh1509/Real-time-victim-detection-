@@ -302,7 +302,7 @@ static void testRadar() {
   // Target beyond the range
   {
     g_ev.clear(); RadarSim s(301); RadarRun r; r.det.setEventHandler(onTagEvent);
-    r.run(60, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 150, 15, 6, 1.5); f.stillCm = 380; });
+    r.run(60, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 380, 15, 6, 1.5); });
     check(countEv(TEV_PRESENCE_ON) == 0, "RAD  breathing person at 3.8 m (outside the 3 m range)", "ignored");
   }
   // Victim moving occasionally keeps presence; brief dropouts tolerated
@@ -315,6 +315,37 @@ static void testRadar() {
     });
     snprintf(d, sizeof d, "presence on %d, off %d", countEv(TEV_PRESENCE_ON), countEv(TEV_PRESENCE_OFF));
     check(countEv(TEV_PRESENCE_ON) == 1 && countEv(TEV_PRESENCE_OFF) == 0, "RAD  victim moving now and then, 3 s dropout", d);
+  }
+  // Firmware that leaves the stationary distance at 0 (vendor examples, Tasmota captures)
+  {
+    int ok = 0;
+    for (double cm : {170.0, 260.0}) {
+      g_ev.clear(); RadarSim s((unsigned)cm + 400); RadarRun r; r.det.setEventHandler(onTagEvent);
+      r.run(90, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, cm, 15, 6, 1.5); f.stillCm = 0; f.detectCm = 0; });
+      const TagEvent *p = firstEv(TEV_PRESENCE_ON), *b = firstEv(TEV_BREATHING_ON);
+      if (p && fabs(p->value1 * 100 - cm) < 80 && b && fabs(b->value1 - 15) < 2) ok++;
+    }
+    snprintf(d, sizeof d, "%d/2 with presence at the right distance and breathing found", ok);
+    check(ok == 2, "RAD  stationary distance field 0: distance from the gate energies", d);
+  }
+  {
+    g_ev.clear(); RadarSim s(410); RadarRun r; r.det.setEventHandler(onTagEvent);
+    r.run(60, [&](double t, RadarFrame &f) { breathingPerson(s, f, t, 330, 15, 6, 1.5); f.stillCm = 0; f.detectCm = 0; });
+    check(countEv(TEV_PRESENCE_ON) == 0, "RAD  distance 0 with the energy only beyond 3 m -> not counted",
+          countEv(TEV_PRESENCE_ON) ? "counted" : "ignored");
+  }
+  // Frames stamped 1 ms after the radar task read its clock (task timing)
+  {
+    g_ev.clear(); RadarSim s(420); RadarDetector det; Ld2410Parser parser; det.setEventHandler(onTagEvent);
+    for (uint32_t t = 0; t < 60000; t += 100) {
+      RadarFrame f = {}; breathingPerson(s, f, t / 1000.0, 150, 15, 6, 1.5);
+      for (uint8_t b : encodeReport(f, true)) if (parser.push(b) == Ld2410Parser::LD_FRAME) det.addFrame(parser.frame(), t + 1);
+      det.tick(t);                                   // tick with the older time
+    }
+    snprintf(d, sizeof d, "presence %d, transient/false ends %d", countEv(TEV_PRESENCE_ON),
+             countEv(TEV_PRESENCE_REJECTED) + countEv(TEV_PRESENCE_OFF));
+    check(countEv(TEV_PRESENCE_ON) == 1 && countEv(TEV_PRESENCE_REJECTED) == 0 && countEv(TEV_PRESENCE_OFF) == 0,
+          "RAD  frame times 1 ms ahead of the task clock -> no false loss", d);
   }
   // Fan / machine: steady moving target, no breathing rhythm
   {
@@ -464,6 +495,19 @@ static void testCo2() {
              off ? "yes" : "n/a", st.accumulation ? "yes" : "no");
     check(!st.accumulation && (countEv(TEV_CO2_RISE_ON) == 0 || (off && off->timeMs < 480000)),
           "CO2  rescuer breathing near the tag for 60 s, then leaving", d);
+  }
+  // Sensor fault: reset() forgets the old accumulation (no stale +25 after recovery)
+  {
+    g_ev.clear(); Co2Sim s(160); Co2Run r; r.det.setEventHandler(onTagEvent);
+    r.run(s, 600, [&](double t) { return t < 60 ? 430.0 : 430.0 + 100.0 * (t - 60) / 60.0; });
+    Co2Status a; r.det.getStatus(r.t, a);
+    r.det.reset();
+    Co2Status b; r.det.getStatus(r.t, b);
+    Co2Sim s2(161, 430); r.run(s2, 300, [&](double) { return 430.0; });
+    Co2Status c; r.det.getStatus(r.t, c);
+    snprintf(d, sizeof d, "before %d, after reset %d (valid %d), after 5 min fresh air %d", a.accumulation, b.accumulation, b.valid,
+             c.accumulation);
+    check(a.accumulation && !b.accumulation && !b.valid && !c.accumulation, "CO2  reset on sensor fault clears the accumulation", d);
   }
   // Someone breathing repeatedly right next to the tag (victim's face nearby)
   {
