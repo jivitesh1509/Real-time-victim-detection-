@@ -136,7 +136,7 @@ static const uint32_t FUSION_NO_IMU_MS       = 30000UL;  // start without an IMU
 static const uint32_t FUSION_ROTATION_MS     = 1000UL;   // sustained rotation = handling
 static const float    FUSION_HANDLING_DPS    = 45.0f;    // fast turn = handling
 static const uint32_t FUSION_FALL_LINK_MS    = 3000UL;   // a fall this soon after the first movement = its own tumble
-static const uint32_t FUSION_PASSERBY_MARGIN_MS = 90000UL; // a passer-by's breath may raise CO2 this long
+static const uint32_t FUSION_PASSERBY_MARGIN_MS = 120000UL; // a passer-by's breath may raise CO2 this long
 
 // ------------- IMU CONFIGURATION (identical to MPU6050_ESP32S3 v2.1) -------------
 // ---------- Hardware and reporting ----------
@@ -2086,6 +2086,9 @@ private:
     if (pendingPasserBy_) markPasserBy(pendingPasserByMs_);
     pendingPasserBy_ = false;
     if (presence_) {
+      // A confirmed person who walked away was a visitor - a rescuer whose
+      // breath stays in the void for a while.
+      if (leaving_ && !reacquired_) markPasserBy(lastSeenMs_);
       endPresence(now);
     } else if (trackFrames_ >= RADAR_MIN_TRACK_FRAMES) {
       rejections_++;
@@ -2467,6 +2470,7 @@ struct Co2Status {
   bool     valid, ready;             // a reading arrived / warm-up done
   uint16_t ppm;
   float    filtered, denoised, rate; // ppm, ppm, ppm/min
+  float    recentPpm;                // mean of the last 4 readings (20 s): the level now, without filter lag
   bool     rateValid;
   float    tempC, rh;
   bool     rising;                   // rate above threshold now
@@ -2574,6 +2578,7 @@ public:
     st.ppm = ppm_;
     st.filtered = filtered_;
     st.denoised = rateValid_ ? out_[CO2_DWT_WINDOW - 1] : filtered_;
+    st.recentPpm = recentMean();
     st.rate = rateValid_ ? rate_ : 0.0f;
     st.rateValid = rateValid_;
     st.tempC = tempC_;
@@ -2639,6 +2644,14 @@ private:
     const double den = n * sxx - sx * sx;
     if (fabs(den) < 1.0e-9) return 0.0f;
     return (float)((n * sxy - sx * sy) / den);
+  }
+
+  float recentMean() const {
+    if (rawCount_ == 0) return filtered_;
+    const uint8_t n = rawCount_ < 4 ? rawCount_ : 4;
+    float sum = 0.0f;
+    for (uint8_t i = 1; i <= n; i++) sum += raw_[(rawHead_ + CO2_RAW_WINDOW - i) % CO2_RAW_WINDOW];
+    return sum / n;
   }
 
   // Least-squares slope (ppm/min) of the raw readings of the last minute.
@@ -2814,11 +2827,11 @@ struct FusionInputs {
   float imuGyroDps;
   uint32_t imuCollapses;             // falls (>= 80 ms free fall + impact) counted by the IMU
   uint32_t imuPatterns, imuBodyMovements, imuTaps;   // IMU evidence counters
-  bool  radarValid, radarPresence, radarBreathing, radarPasserBySeen;
+  bool  radarValid, radarPresence, radarBreathing, radarHeld, radarPasserBySeen;   // held: no current return
   uint32_t radarLastPasserByMs;
   bool  co2Valid, co2Accumulation;
   uint32_t co2RiseStartMs;
-  float co2Level;                    // denoised ppm
+  float co2Level;                    // ppm now (mean of the last 4 readings: the filtered level lags ~2 min)
 };
 
 struct FusionStatus {
@@ -2979,9 +2992,20 @@ private:
       components_ = 0;
       return;
     }
-    // A vibrating tag saturates every radar gate, so radar evidence is not
-    // counted while the IMU reports vibration.
-    radarSuppressed_ = in.radarValid && in.radarPresence && in.imuVibration;
+    // A vibrating tag fills every radar gate with motion, which can look like
+    // a target. Radar evidence is not counted while the IMU reports
+    // vibration, nor afterwards until the radar has seen a current return for
+    // RADAR_CONFIRM_MS (a presence made of vibration is only held, never seen).
+    if (in.radarPresence && in.imuVibration) {
+      radarTainted_ = true;
+      freshMs_ = 0;
+    }
+    if (!in.radarPresence) radarTainted_ = false;
+    if (radarTainted_ && !in.imuVibration && in.radarValid && !in.radarHeld) {
+      freshMs_ += FUSION_PERIOD_MS;
+      if (freshMs_ >= RADAR_CONFIRM_MS) radarTainted_ = false;
+    }
+    radarSuppressed_ = in.radarValid && in.radarPresence && (in.imuVibration || radarTainted_);
     if (in.radarValid && in.radarPresence && !radarSuppressed_) {
       presencePts_ = LPI_RADAR_PRESENCE;
       if (in.radarBreathing) breathingPts_ = LPI_RADAR_BREATHING;
@@ -3149,6 +3173,8 @@ private:
   uint8_t  lpi_ = 0, maxLpi_ = 0, components_ = 0;
   uint8_t  presencePts_ = 0, breathingPts_ = 0, co2Pts_ = 0, imuPts_ = 0;
   bool     co2Suppressed_ = false, imuStale_ = false, co2Waiting_ = false, radarSuppressed_ = false;
+  bool     radarTainted_ = false;
+  uint32_t freshMs_ = 0;
   // CO2 reference and accumulation episode
   uint32_t co2ArmMs_ = 0, co2RefMs_ = 0, co2EpisodeMs_ = 0, lastMarkMs_ = 0, reportedMarkMs_ = 0;
   uint32_t co2WaitMs_ = 0;
@@ -4392,12 +4418,13 @@ static void runFusion(uint32_t now) {
   in.radarValid    = rs.health.responding;
   in.radarPresence = rs.health.responding && rs.status.presence;
   in.radarBreathing = rs.health.responding && rs.status.breathing;
+  in.radarHeld     = rs.status.presenceHeld;
   in.radarPasserBySeen   = rs.status.passerBySeen;
   in.radarLastPasserByMs = rs.status.lastPasserByMs;
   in.co2Valid        = cs.running && cs.status.ready;
   in.co2Accumulation = cs.status.accumulation;
   in.co2RiseStartMs  = cs.status.riseStartMs;
-  in.co2Level        = cs.status.denoised;
+  in.co2Level        = cs.status.recentPpm;
   g_fusion.update(in);
 }
 
@@ -5086,7 +5113,7 @@ static void printReport(uint32_t now) {
   // Radar presence
   Serial.printf("  Radar presence  : +%-2u ", (unsigned)fs.presencePts);
   if (!radarOk) Serial.println("radar not responding");
-  else if (fs.radarSuppressed) Serial.println("ignored while the tag vibrates (vibration fills every radar gate)");
+  else if (fs.radarSuppressed) Serial.println("ignored during and just after vibration (vibration fills every radar gate)");
   else if (r.presence && r.presenceHeld) Serial.printf("held at %.2f m - no return for %.0f s (kept up to %.0f s; a "
                                                        "still person can fade)\n", r.trackDistM, r.heldSeconds,
                                                        RADAR_HOLD_MS / 1000.0f);

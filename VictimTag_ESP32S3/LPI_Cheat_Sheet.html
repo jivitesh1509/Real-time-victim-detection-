@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VictimTag LPI Cheat Sheet</title>
+<style>
+  @page { size: A4; margin: 7mm 9mm 6mm; }
+  :root { --ink: #14202B; --ink2: #3E4A57; --muted: #5B6672; --hair: #CDD5DD; --wash: #EEF2F5;
+          --s1: #2A78D6; --s2: #EB6834; --s3: #1BAF7A; --s4: #EDA100; --alert: #C53030; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { font-family: Carlito, Calibri, "Liberation Sans", Arial, sans-serif; color: var(--ink); font-size: 9pt; line-height: 1.24; }
+  h1 { font-family: Caladea, Cambria, Georgia, serif; font-size: 17pt; white-space: nowrap; margin: 0; line-height: 1.1; }
+  h2 { font-family: Caladea, Cambria, Georgia, serif; font-size: 11.5pt; margin: 0 0 3pt; padding-bottom: 2pt; border-bottom: 1.2pt solid var(--ink); }
+  p { margin: 0; }
+  .top { display: flex; justify-content: space-between; align-items: flex-end; gap: 12pt; margin-bottom: 6pt; }
+  .top .sub { color: var(--muted); font-size: 8.2pt; text-align: right; max-width: 52%; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5pt 11pt; }
+  .full { grid-column: 1 / -1; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; vertical-align: top; padding: 1.8pt 4pt; border-bottom: 0.6pt solid var(--hair); }
+  th { font-size: 8pt; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
+  td.n { text-align: right; font-weight: 700; white-space: nowrap; }
+  .sw { display: inline-block; width: 7pt; height: 7pt; border-radius: 1.5pt; margin-right: 4pt; vertical-align: -0.5pt; }
+  .bar { display: flex; height: 9pt; gap: 1.5pt; margin: 3pt 0 2pt; position: relative; }
+  .bar i { display: block; height: 100%; }
+  .scale { position: relative; height: 10pt; font-size: 7.6pt; color: var(--muted); }
+  .scale span { position: absolute; transform: translateX(-50%); }
+  .rule { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4pt; margin-top: 4pt; }
+  .rule div { background: var(--wash); border-radius: 3pt; padding: 3pt 5pt; }
+  .rule b { display: block; font-size: 10.5pt; }
+  .alert { color: var(--alert); font-weight: 700; }
+  .flow { display: flex; align-items: center; gap: 4pt; flex-wrap: wrap; margin: 2pt 0 3pt; }
+  .flow span.box { border: 0.8pt solid var(--ink2); border-radius: 3pt; padding: 1.5pt 5pt; font-weight: 700; }
+  .flow span.dark { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .qa { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 2pt 10pt; }
+  .qa div { padding: 2.2pt 0; border-bottom: 0.6pt solid var(--hair); }
+  .qa b { display: block; }
+  .nums { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1pt 10pt; font-size: 8.5pt; }
+  .nums div { display: flex; justify-content: space-between; gap: 6pt; border-bottom: 0.6pt dotted var(--hair); padding: 1pt 0; }
+  .nums b { white-space: nowrap; }
+  .foot { margin-top: 3pt; font-size: 8.4pt; color: var(--muted); display: flex; justify-content: space-between; gap: 10pt; }
+  .tight td { padding-top: 1.4pt; padding-bottom: 1.4pt; }
+  .strip { font-size: 8.6pt; line-height: 1.45; }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>VictimTag LPI – cheat sheet</h1>
+  <p class="sub">Multi-modal sensor fusion tag: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3 · Life Probability Index 0–100</p>
+</div>
+
+<div class="grid">
+  <section>
+    <h2>1 · The score</h2>
+    <table class="tight">
+      <tr><th>Evidence</th><th style="text-align:right">Pts</th><th>Earns points when</th></tr>
+      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s1)"></span>Presence</td><td class="n">+40</td><td>person at one spot ≤ 3 m for 10 s</td></tr>
+      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s2)"></span>Breathing</td><td class="n">+15</td><td>rhythm 8–40 /min (experimental)</td></tr>
+      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s3)"></span>CO₂ rise</td><td class="n">+25</td><td>≥ 15 ppm/min for 60 s, +30 ppm</td></tr>
+      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s4)"></span>IMU</td><td class="n">+20</td><td>tap pattern or body movement</td></tr>
+    </table>
+    <div class="bar"><i style="flex:40;background:var(--s1)"></i><i style="flex:15;background:var(--s2)"></i><i style="flex:25;background:var(--s3)"></i><i style="flex:20;background:var(--s4)"></i></div>
+    <div class="scale"><span style="left:0;transform:none">0</span><span style="left:60%">60 hold</span><span style="left:75%">75 alert</span><span style="left:100%;transform:translateX(-100%)">100</span></div>
+    <div class="rule">
+      <div><b class="alert">≥ 75 for 3 s</b>raises VICTIM ALERT</div>
+      <div><b>≥ 60</b>keeps an alert on</div>
+      <div><b>30 s below 60</b>clears it</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2 · No single sensor can alert</h2>
+    <table class="tight">
+      <tr><th>Evidence</th><th style="text-align:right">LPI</th><th>Result</th></tr>
+      <tr><td>Presence (+ breathing)</td><td class="n">40 / 55</td><td>no alert: could be a rescuer</td></tr>
+      <tr><td>CO₂ rising only</td><td class="n">25</td><td>no alert: could be people nearby</td></tr>
+      <tr><td>Presence + breathing + knocks</td><td class="n">75</td><td><span class="alert">ALERT</span> conscious victim</td></tr>
+      <tr><td>Presence + breathing + CO₂</td><td class="n">80</td><td><span class="alert">ALERT</span> unconscious victim</td></tr>
+      <tr><td>Presence + CO₂ + knocks</td><td class="n">85</td><td><span class="alert">ALERT</span> no breathing found</td></tr>
+    </table>
+    <h2 style="margin-top:6pt">3 · Tag states</h2>
+    <div class="flow"><span class="box">Being handled</span>→<span class="box">Hold-off 60 s</span>→<span class="box dark">ARMED</span><span style="color:var(--muted)">· tag falls on its own →</span><span class="box">Settling 15 s</span>→<span class="box dark">ARMED</span></div>
+    <p>Nothing is scored until armed. Evidence from before arming counts only if new evidence follows (new tap pattern; CO₂ +30 ppm in 60 s). An active alert is <b>kept</b> through a fall.</p>
+  </section>
+
+  <section class="full">
+    <h2>4 · How each false alarm is eliminated</h2>
+    <table>
+      <tr><th style="width:18%">Could look like a victim</th><th>What the tag does</th><th style="width:13%">Stopped by</th><th style="width:7%">Demo</th></tr>
+      <tr><td>Rescuers placing the tag</td><td>IMU detects handling (rotation &gt; 1 s, fast turn, fall); 60 s hold-off; old evidence must keep growing</td><td>IMU + Fusion</td><td>T2, X3</td></tr>
+      <tr><td>People walking past</td><td>Presence needs 10 s at one spot; moved &gt; 1.2 m = walker; a CO₂ rise near walkers counts only if still rising 60 s after their breath clears</td><td>Radar + Fusion</td><td>T3, X2</td></tr>
+      <tr><td>Rescuer standing still</td><td>Radar alone gives 55 at most: a second, physically different sensor is always needed</td><td>Fusion</td><td>X1, T4</td></tr>
+      <tr><td>Breath on the CO₂ sensor</td><td>Jump ≥ 100 ppm between two 5 s readings = puff; CO₂ blocked 2 min; real rise must last 60 s and add 30 ppm</td><td>CO₂ detector</td><td>T6</td></tr>
+      <tr><td>Machinery / vibrating phone</td><td>Vibration recognised; knocks paused; radar ignored during it and until the target is seen again for 10 s</td><td>IMU + Fusion</td><td>T9, X4</td></tr>
+      <tr><td>Footsteps, handling</td><td>A knock must be sharp, high-frequency, fast-decaying, with a human rhythm; footsteps are soft slow thumps</td><td>IMU knock tests</td><td>X5</td></tr>
+      <tr><td>CO₂ drift</td><td>15 ppm/min for 60 s is 50–100× faster than natural drift</td><td>CO₂ detector</td><td>T1</td></tr>
+      <tr><td>Sensor drop-out</td><td>Radar silent 2 s = fault: old evidence dropped, auto-recovery; CO₂ and IMU keep running</td><td>Fault handling</td><td>T12</td></tr>
+      <tr><td>Debris moving / falling</td><td>Tilt ≥ 5° and free fall ≥ 80 ms + impact raise rescuer-safety warnings, never life signs</td><td>IMU safety</td><td>T11, X8</td></tr>
+    </table>
+  </section>
+
+  <section class="full">
+    <h2>5 · Likely questions</h2>
+    <div class="qa">
+      <div><b>Why 75?</b>It is the lowest line that always needs two different sensor types. Radar alone tops out at 55.</div>
+      <div><b>Why a 60 s hold-off?</b>Rescuers placing the tag are right next to it. 60 s lets them step away; handling restarts it.</div>
+      <div><b>An unconscious victim?</b>Presence 40 + breathing 15 + CO₂ 25 = 80: alert without any movement (X7).</div>
+      <div><b>A rescuer standing still?</b>Radar gives 55 at most, so no alert (X1).</div>
+      <div><b>Breath puff vs victim?</b>A puff jumps 100+ ppm in one reading and decays; a void fills slowly and steadily (T6).</div>
+      <div><b>Why 15 ppm/min?</b>A resting adult raises CO₂ about 300 ppm/min per m³, so ≈ 15 ppm/min in a 20 m³ void. Covers voids up to ~20 m³.</div>
+      <div><b>If a sensor fails?</b>Detected in seconds (radar 2 s, CO₂ 15 s), its evidence dropped, it reconnects itself; the others continue.</div>
+      <div><b>How good is breathing?</b>Experimental. Simulation: 16/16 rates within 0.1 /min, 36/36 with knocking. Only 15 points; no alert depends on it.</div>
+      <div><b>How do you know it works?</b>20/20 scenarios through the firmware’s own code, 62 + 96 unit tests, and the 12 hardware validation tests.</div>
+      <div><b>Range and speed?</b>Radar 3 m. CO₂ rise found in ~1 min (small void) to ~6 min (17 m³). Alert 3 s after LPI ≥ 75.</div>
+      <div><b>Two weaknesses you found?</b>Rescuers’ CO₂ counted through sensor lag; vibration-made radar presence lingered. Both fixed (X3, X4).</div>
+      <div><b>What next?</b>Phase 3: DWM1000 UWB position + RFM95W LoRa packet to a command-post map.</div>
+    </div>
+  </section>
+
+  <section class="full">
+    <h2>6 · Key numbers</h2>
+    <p class="strip">Range <b>3 m</b> · presence <b>10 s, 80 %</b> · walker <b>&gt; 1.2 m</b> · still person held <b>2 min</b> · breathing window <b>32 s at 5 Hz</b> · CO₂ rise <b>15 ppm/min for 60 s, +30 ppm</b> · puff <b>≥ 100 ppm → 2 min block</b> · CO₂ after passers-by <b>120 s + 60 s</b> · hold-off / settling <b>60 s / 15 s</b> · IMU <b>500 Hz</b> · shift / fall <b>5° / 80 ms</b> · alert <b>75 for 3 s, hold 60, clear 30 s</b></p>
+    <p class="strip" style="color:var(--muted);margin-top:2pt">Simulation proves the logic; the hardware tests T1–T12 are the acceptance evidence. Demo IDs refer to the LPI Simulator · VictimTag_ESP32S3 v1.0</p>
+  </section>
+</div>
+
+</body>
+</html>

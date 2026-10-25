@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "tag_engine.inc"
+#include "sim_tag.h"
 
 static int g_pass = 0, g_fail = 0;
 static void check(bool ok, const char *name, const char *detail) {
@@ -28,33 +29,6 @@ static int countEv(TagEventType t, TagReason r = (TagReason)255) {
 static const TagEvent *firstEv(TagEventType t) {
   for (const TagEvent &e : g_ev) if (e.type == t) return &e;
   return nullptr;
-}
-
-// ---------------------------------------------------------------------------
-// LD2410C frame encoding (protocol as implemented by the radar)
-// ---------------------------------------------------------------------------
-static void put16(std::vector<uint8_t> &v, uint16_t x) { v.push_back(x & 0xFF); v.push_back(x >> 8); }
-
-static std::vector<uint8_t> encodeReport(const RadarFrame &f, bool engineering, bool extra = true) {
-  std::vector<uint8_t> p;
-  p.push_back(engineering ? 0x01 : 0x02);
-  p.push_back(0xAA);
-  p.push_back(f.target);
-  put16(p, f.movingCm); p.push_back(f.movingEnergy);
-  put16(p, f.stillCm);  p.push_back(f.stillEnergy);
-  put16(p, f.detectCm);
-  if (engineering) {
-    p.push_back(8); p.push_back(8);
-    for (int i = 0; i < 9; i++) p.push_back(f.gateMoving[i]);
-    for (int i = 0; i < 9; i++) p.push_back(f.gateStill[i]);
-    if (extra) { p.push_back(0x5A); p.push_back(0x00); }   // light sensor, OUT pin (newer firmware)
-  }
-  p.push_back(0x55); p.push_back(0x00);
-  std::vector<uint8_t> out = {0xF4, 0xF3, 0xF2, 0xF1};
-  put16(out, (uint16_t)p.size());
-  out.insert(out.end(), p.begin(), p.end());
-  out.insert(out.end(), {0xF8, 0xF7, 0xF6, 0xF5});
-  return out;
 }
 
 static std::vector<uint8_t> encodeAck(uint16_t cmd, uint16_t status, const std::vector<uint8_t> &data) {
@@ -137,88 +111,6 @@ static void testParser() {
               a1.data[2] == 4 && a1.data[22] == 1 && a2.command == 0x00A0 && a2.data[3] == 0x02 && a2.data[2] == 0x04;
     check(ok, "PAR  ACKs (read parameters, firmware) between report frames", "command, status, payload");
   }
-}
-
-// ---------------------------------------------------------------------------
-// Radar scene simulation (10 Hz frames through the parser)
-// ---------------------------------------------------------------------------
-struct RadarSim {
-  std::mt19937 rng;
-  std::normal_distribution<double> n01{0.0, 1.0};
-  double ar = 0.0;            // coloured noise state
-  explicit RadarSim(unsigned seed) : rng(seed) {}
-  double noise(double sigma, double rho = 0.8) { ar = rho * ar + sqrt(1 - rho * rho) * n01(rng); return sigma * ar; }
-  double white(double s) { return s * n01(rng); }
-};
-
-static uint8_t clampE(double e) { return (uint8_t)(e < 0 ? 0 : (e > 100 ? 100 : e + 0.5)); }
-
-struct RadarRun {
-  RadarDetector det;
-  Ld2410Parser parser;
-  uint32_t t = 0;
-  void feed(const RadarFrame &f) {
-    for (uint8_t b : encodeReport(f, true)) {
-      if (parser.push(b) == Ld2410Parser::LD_FRAME) det.addFrame(parser.frame(), t);
-    }
-  }
-  // scene(t_seconds, frame&) fills one frame; run for seconds at 10 Hz
-  void run(double seconds, const std::function<void(double, RadarFrame &)> &scene) {
-    const uint32_t end = t + (uint32_t)(seconds * 1000);
-    while (t < end) {
-      RadarFrame f = {};
-      scene(t / 1000.0, f);
-      feed(f);
-      det.tick(t);
-      t += 100;
-      det.tick(t - 50);
-    }
-  }
-};
-
-// Real LD2410C engineering frames always report 0 stationary energy for
-// gates 0 and 1 (< 1.5 m); close-range movement appears as moving energy.
-static void emptyGates(RadarSim &s, RadarFrame &f) {
-  for (int g = 0; g < 9; g++) {
-    f.gateMoving[g] = clampE((g <= 1 ? 8 : 4) + s.white(2));
-    f.gateStill[g] = g <= 1 ? 0 : clampE(6 + s.white(2));
-  }
-}
-
-// Still person breathing at `cm`, breathing amplitude `amp` (energy units)
-// Gate i covers i x 0.75 m to (i + 1) x 0.75 m. Beyond 1.5 m the breathing
-// modulates the stationary energy; closer than that (gates 0-1) the chest
-// movement registers as moving energy and the radar reports a moving target.
-static void breathingPerson(RadarSim &s, RadarFrame &f, double t, double cm, double bpm, double amp, double noiseSigma) {
-  emptyGates(s, f);
-  const int g = (int)(cm / 75.0);
-  const double e = 52 + amp * sin(2 * M_PI * bpm / 60.0 * t) + s.noise(noiseSigma);
-  if (g <= 1) {
-    f.gateMoving[g] = clampE(e);
-    if (g < 8) f.gateMoving[g + 1] = clampE(e * 0.4);
-    f.target = RADAR_MOVING;
-    f.movingCm = (uint16_t)(cm + s.white(15));
-    f.movingEnergy = f.gateMoving[g];
-    f.detectCm = f.movingCm;
-    return;
-  }
-  f.gateStill[g] = clampE(e);
-  f.gateStill[g - 1] = clampE(g - 1 >= 2 ? e * 0.45 : 0);
-  if (g < 8) f.gateStill[g + 1] = clampE(e * 0.35);
-  f.target = RADAR_STATIONARY;
-  f.stillCm = (uint16_t)(cm + s.white(15));
-  f.stillEnergy = f.gateStill[g];
-  f.detectCm = f.stillCm;
-}
-
-// A knock: the victim's arm moves for 1.5-3 s, filling the person's gate.
-static void knockBurst(RadarSim &s, RadarFrame &f, double cm) {
-  const int g = (int)(cm / 75.0);
-  f.gateMoving[g] = clampE(85 + s.white(8));
-  if (g >= 2) f.gateStill[g] = clampE(80 + s.white(8));
-  f.target |= RADAR_MOVING;
-  f.movingCm = (uint16_t)(cm + s.white(15));
-  f.movingEnergy = f.gateMoving[g];
 }
 
 static void testRadar() {
@@ -484,39 +376,27 @@ static void testRadar() {
              a.passerBySeen, walk2, b.passerBySeen, b.presence, c.passerBySeen);
     check(a.passerBySeen && b.presence && !b.passerBySeen && c.presence && !c.passerBySeen,
           "RAD  passer-by marks: walker yes; victim crawling in or shifting no", d);
+    // a rescuer who stood beside the tag (confirmed presence) and walks away is marked
+    g_ev.clear(); RadarSim s4(603); RadarRun r4; r4.det.setEventHandler(onTagEvent);
+    r4.run(60, [&](double t, RadarFrame &f) {
+      if (t < 30) { breathingPerson(s4, f, t, 80, 15, 6.0, 1.5); return; }
+      emptyGates(s4, f);
+      const double cm = 80 + (t - 30) * 90;
+      if (cm < 300) {
+        const int g = (int)(cm / 75 + 0.5);
+        f.gateMoving[g] = clampE(75 + s4.white(8));
+        f.target = RADAR_MOVING; f.movingCm = (uint16_t)cm; f.movingEnergy = f.gateMoving[g]; f.detectCm = (uint16_t)cm;
+      } else {
+        f.target = RADAR_NONE;
+      }
+    });
+    RadarStatus e4; r4.det.getStatus(r4.t, e4);
+    const TagEvent *off4 = firstEv(TEV_PRESENCE_OFF);
+    snprintf(d, sizeof d, "presence ended at %.1f s (walked away at 30 s), marked %d at %.1f s", off4 ? off4->timeMs / 1000.0 : -1.0,
+             e4.passerBySeen, e4.lastPasserByMs / 1000.0);
+    check(off4 && off4->timeMs < 40000 && e4.passerBySeen, "RAD  confirmed person who walks away -> marked as a passer-by", d);
   }
 }
-
-// ---------------------------------------------------------------------------
-// SCD40 simulation: true CO2 at the sensor -> first-order sensor response ->
-// 5 s readings with noise, integer ppm
-// ---------------------------------------------------------------------------
-struct Co2Sim {
-  std::mt19937 rng;
-  std::normal_distribution<double> n01{0.0, 1.0};
-  double reading = 420, tau = 60;
-  explicit Co2Sim(unsigned seed, double start = 420, double tauS = 60) : rng(seed), reading(start), tau(tauS) {}
-};
-
-struct Co2Run {
-  Co2Detector det;
-  uint32_t t = 0;
-  // truth(t) in ppm at the sensor inlet; returns events
-  void run(Co2Sim &s, double seconds, const std::function<double(double)> &truth, double noise = 6.0) {
-    const uint32_t end = t + (uint32_t)(seconds * 1000);
-    double sensed = s.reading;
-    while (t < end) {
-      for (int k = 0; k < 50; k++) {              // 100 ms physics
-        const double c = truth((t + k * 100) / 1000.0);
-        sensed += (c - sensed) * (0.1 / s.tau);
-      }
-      t += 5000;
-      s.reading = sensed;
-      double v = sensed + noise * s.n01(s.rng);
-      det.addSample((uint16_t)(v + 0.5), 26.0f, 60.0f, t);
-    }
-  }
-};
 
 static void testCo2() {
   printf("\n=== CO2 accumulation ===\n");
@@ -824,8 +704,28 @@ static void testFusion() {
     r.in.imuVibration = false;
     r.run(1);
     FusionStatus b = r.st();
-    snprintf(d, sizeof d, "while vibrating LPI %u (suppressed %d), after LPI %u", a.lpi, a.radarSuppressed, b.lpi);
-    check(a.lpi == 0 && a.radarSuppressed && b.lpi == 55, "FUS  radar not counted while the tag vibrates", d);
+    r.run(10);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "while vibrating LPI %u (suppressed %d), 1 s after %u, 11 s after %u", a.lpi, a.radarSuppressed,
+             b.lpi, c.lpi);
+    check(a.lpi == 0 && a.radarSuppressed && b.lpi == 0 && c.lpi == 55,
+          "FUS  radar not counted while the tag vibrates (and 10 s after)", d);
+  }
+  {
+    // presence that appeared during vibration and is only held afterwards (no return) is not counted;
+    // once the radar sees the target again for 10 s it counts
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuVibration = true; r.run(15);
+    r.in.radarPresence = true; r.run(15);                             // radar "presence" made of vibration
+    r.in.imuVibration = false; r.in.radarHeld = true; r.run(20);      // machine off: only held
+    FusionStatus a = r.st();
+    r.in.radarHeld = false; r.run(5);
+    FusionStatus b = r.st();
+    r.run(6);
+    FusionStatus c = r.st();
+    snprintf(d, sizeof d, "after vibration, held only: LPI %u; current return 5 s: %u; 11 s: %u", a.lpi, b.lpi, c.lpi);
+    check(a.lpi == 0 && a.radarSuppressed && b.lpi == 0 && c.lpi == 40, "FUS  radar presence formed during vibration needs fresh returns", d);
   }
   // CO2 the rescuers left in a semi-enclosed void (rise confirmed before arming,
   // then flat) is not counted; it counts once the level keeps rising
@@ -848,15 +748,16 @@ static void testFusion() {
     r.in.radarPasserBySeen = true; r.in.radarLastPasserByMs = r.t;      // passer-by at 100 s
     r.run(30, rising);
     r.in.co2Accumulation = true; r.in.co2RiseStartMs = 70000;          // rise from 70 s, confirmed at 130 s
-    r.run(100, rising);                                                // 230 s: mark + 90 s = 190 s, + 60 s = 250 s
+    const double counts = 100 + (FUSION_PASSERBY_MARGIN_MS + CO2_SUSTAIN_MS) / 1000.0;   // mark + margin + 60 s
+    r.run(counts - 130 - 20, rising);                                  // 20 s before it may count
     FusionStatus a = r.st();
-    r.run(30, rising);                                                 // 260 s
+    r.run(30, rising);                                                 // 10 s after
     FusionStatus b = r.st();
     r.in.radarLastPasserByMs = r.t;                                    // another passer-by while it is counted
     r.run(60, rising);
     FusionStatus c = r.st();
-    snprintf(d, sizeof d, "at 230 s CO2 %u (suppressed %d), at 260 s %u, after a later passer-by %u", a.co2Pts, a.co2Suppressed,
-             b.co2Pts, c.co2Pts);
+    snprintf(d, sizeof d, "20 s before: CO2 %u (on hold %d), 10 s after: %u, after a later passer-by %u", a.co2Pts,
+             a.co2Suppressed, b.co2Pts, c.co2Pts);
     check(a.co2Pts == 0 && a.co2Suppressed && b.co2Pts == LPI_CO2_RISE && c.co2Pts == LPI_CO2_RISE,
           "FUS  passer-by delays the CO2 rise; a later one cannot remove it", d);
   }

@@ -159,14 +159,14 @@ Type **`g`** to add the radar's per-gate energies (energy / radar threshold) to 
 
 | Source of false alarms | Defence |
 |---|---|
-| **Rescuers placing the tag** | The IMU detects handling; scoring starts 60 s after the tag comes to rest. Evidence from before arming needs fresh evidence after it: the IMU flag counts only after a new tap pattern (or 3 new knocks / a body movement), and a CO₂ rise that began before arming counts only if CO₂ rises another 30 ppm over the 60 s after arming (CO₂ the rescuers breathed into the void stays flat or falls) |
-| **People walking past** | The radar follows each target. One that moves more than 1.2 m (smoothed distance), or a moving target seen for less than 10 s, is a passer-by. A CO₂ rise that begins within 90 s of a passer-by is held until their breath has cleared (90 s) and counts only if it is still rising (+30 ppm over the next 60 s); once counted, later passers-by cannot remove it. Not passers-by: a target that walks in and stays (a victim crawling into place), a confirmed person shifting position, the same person seen again at the same spot, a still return that flickers |
+| **Rescuers placing the tag** | The IMU detects handling; scoring starts 60 s after the tag comes to rest. Evidence from before arming needs fresh evidence after it: the IMU flag counts only after a new tap pattern (or 3 new knocks / a body movement), and a CO₂ rise that began before arming counts only if CO₂ rises another 30 ppm over the 60 s after arming (CO₂ the rescuers breathed into the void stays flat or falls). That check uses the mean of the last 4 readings, because the filtered level lags the sensor by about 2 minutes and would keep "rising" after the rescuers have gone |
+| **People walking past** | The radar follows each target. One that moves more than 1.2 m (smoothed distance), or a moving target seen for less than 10 s, is a passer-by. A CO₂ rise that begins within 120 s of a passer-by is held until their breath has cleared (120 s) and counts only if it is still rising (+30 ppm over the next 60 s); once counted, later passers-by cannot remove it. A confirmed person who then walks away is also marked (a rescuer who stood at the tag). Not passers-by: a target that walks in and stays (a victim crawling into place), a confirmed person shifting position, the same person seen again at the same spot, a still return that flickers |
 | **People outside the void** | The radar's maximum gate is set to 4 (reports up to ~3.75 m) and the firmware ignores everything reported beyond 3.0 m |
 | **Breath on the CO₂ sensor** | A jump ≥ 100 ppm between two readings is a puff and blocks CO₂ evidence for 2 min. A rise is only accepted if the raw readings are still rising, not decaying. It must also last 60 s and add ≥ 30 ppm. Not blocked: steady breathing at the sensor (3 jumps a minute), and plumes on top of a void that keeps filling (the 2-minute minimum of the readings rises twice in a row) — a victim breathing near the tag |
 | **A victim who keeps knocking** | Each knock moves the arm and fills the radar gate for 1–3 s. Those samples are left out of the breathing analysis, so the rhythm is still found (simulation: 36/36 with knocks every 15–30 s) |
 | **Secondary collapse during an alert** | The alert stays active through the 15 s settling, and evidence already counted (CO₂ rise, IMU) stays counted, so the rescuers do not lose the victim when debris shifts |
 | **Ambient CO₂ drift** | 15 ppm/min is 50–100 × faster than natural outdoor drift. The rate comes from a Kalman filter + Haar DWT denoising + least-squares slope, as in Phase 2 |
-| **Fans, machinery** | A steady moving target has no breathing rhythm, so it scores at most 40. Machinery vibration is rejected by the IMU engine |
+| **Fans, machinery** | A steady moving target has no breathing rhythm, so it scores at most 40. A shaking tag fills every radar gate with motion: while the IMU reports vibration the radar is not counted, and a presence that appeared during vibration counts again only after the radar has seen a current return for 10 s. Knocks are paused during vibration (IMU engine) |
 | **Footsteps, handling, debris settling** | IMU engine v2.1 (96 validated simulation checks): frequency, onset, decay and rhythm tests |
 | **Any single faulty sensor** | Fusion: at most 55 points without a second, independent sensor |
 
@@ -240,17 +240,17 @@ Other keys: `a` = arm now, `g` = gate view, `c` = recalibrate the IMU, `r` = re-
 
 | ESP32 Arduino core | Result | Warnings | Flash | RAM |
 |---|---|---|---|---|
-| 2.0.9 | OK | 0 | 354,301 bytes | 43,752 bytes |
-| 2.0.9, USB CDC On Boot | OK | 0 | 357,625 bytes | 43,864 bytes |
-| 3.3.12 | OK | 0 | 400,944 bytes | 47,440 bytes |
-| 3.3.12, USB CDC On Boot | OK | 0 | 405,312 bytes | 47,616 bytes |
+| 2.0.9 | OK | 0 | 354,521 bytes | 43,768 bytes |
+| 2.0.9, USB CDC On Boot | OK | 0 | 357,837 bytes | 43,880 bytes |
+| 3.3.12 | OK | 0 | 401,172 bytes | 47,440 bytes |
+| 3.3.12, USB CDC On Boot | OK | 0 | 405,584 bytes | 47,632 bytes |
 
 **Software-in-the-loop simulation:**
 - `simulation/run_tag_tests.sh` checks that the tag's IMU configuration and engine are **byte-identical** to the validated MPU6050 module.
 - It then tests the new engines with simulated sensor data:
   - LD2410C frames are encoded byte for byte and fed through the parser.
   - The SCD40 is modelled with its datasheet response time (τ63 = 60 s), 5 s readings and noise.
-- Result: **60 passed, 0 failed**. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
+- Result: **62 passed, 0 failed**. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
 
 | Group | Result |
 |---|---|
@@ -260,9 +260,12 @@ Other keys: `a` = arm now, `g` = gate view, `c` = recalibrate the IMU, `r` = re-
 | Breathing rhythm | 10–30 /min at 0.6–2.7 m: 16/16, worst rate error 0.1 /min, found within 36 s; 8.5 and 38 /min found; **no false rhythm** in 20 × 3 min of stationary noise or 10 × 3 min with movement bursts; fan: no rhythm; knocking victim (1–2 m, knocks every 15–30 s): 36/36, worst error 0.5 /min |
 | CO₂ accumulation | victim in a void of 1 / 5 / 12 / 17 m³ detected 60 / 110 / 200 / 370 s after breathing starts; tag pushed into an occupied void: 135 s; victim's breath plumes on the sensor every 30–110 s on a filling void: 16/16 within 6 min |
 | CO₂ false alarms | 0 in 10 h of ambient air, 0 in 10 h of wandering ambient (±80 ppm), 0 at +5 ppm/min drift, 0/12 single breath puffs (each reported once, never as a "short rise"), 0/8 double exhales; a rescuer breathing nearby for 60 s clears after they leave |
-| Fusion Core | hold-off at power-up and after re-placement; stale knocks ignored, new patterns after arming counted; 80 and 85 → alert; 60 → no alert; alert held at 65, cleared 30 s below 60; CO₂ from before arming counted only while still rising; a passer-by delays CO₂ but cannot remove a counted rise; fall → 15 s settling with the alert kept; a drop at the end of handling → 60 s hold-off; alert cleared as "handled" when the tag is picked up; a victim's body movement does not disarm; works without an IMU |
+| Fusion Core | hold-off at power-up and after re-placement; stale knocks ignored, new patterns after arming counted; 80 and 85 → alert; 60 → no alert; alert held at 65, cleared 30 s below 60; CO₂ from before arming counted only while still rising; a passer-by delays CO₂ but cannot remove a counted rise; fall → 15 s settling with the alert kept; a drop at the end of handling → 60 s hold-off; alert cleared as "handled" when the tag is picked up; a victim's body movement does not disarm; radar presence formed during vibration needs 10 s of fresh returns; works without an IMU |
+| Radar marks | a confirmed person who walks away is marked as a passer-by |
 
 Beyond the suite: 600 three-minute runs of a still target with movement bursts gave no false rhythm (and 1 in 600 without bursts at the heaviest noise, the same as the previous version).
+
+**Demonstration scenarios** (`simulation/build_demo.sh`): the 12 validation tests and 8 extra cases (rescuer standing still, walkers during a CO₂ rise, rescuers' breath during placement, machinery, footsteps, a knocking victim, an unconscious victim, a collapse during an alert) are run through the same detection code with all three sensors simulated together, wired as on the board. Each scenario checks its expected outcome: **20 of 20 as expected**; alerts only in the four victim scenarios. The script also builds `LPI_Simulator.html`. These scenarios found two weaknesses that are fixed in this version: CO₂ left by rescuers could still count after arming because of the sensor and filter lag (X3), and a radar "presence" made by machine vibration could linger for a few seconds after the machine stopped (X4).
 
 ### Known limits (state these in the report)
 
@@ -278,6 +281,13 @@ Beyond the suite: 600 three-minute runs of a still target with movement bursts g
 
 ---
 
+### Demonstration material
+
+| File | Use |
+|---|---|
+| `LPI_Simulator.html` | Open in any browser (works offline). Replays all 20 scenarios second by second: the LPI, each sensor's points, the console messages and why each false alarm was rejected |
+| `LPI_Cheat_Sheet.pdf` | One printable page: how the score works, how each false alarm is eliminated, likely questions and key numbers |
+
 ## 8. Tuning (only if a hardware test fails)
 
 All parameters are in the **USER CONFIGURATION** block at the top of the sketch.
@@ -292,7 +302,7 @@ All parameters are in the **USER CONFIGURATION** block at the top of the sketch.
 | Breathing lost while the victim knocks | `BREATH_BURST_MADS` / `BREATH_MAX_BURST` | 4.0 / 0.5 |
 | CO₂ rise too slow to trigger in your test box | `CO2_RATE_THRESHOLD` | 10 (more false alarms from drift) |
 | Breath puffs still counted | `CO2_PUFF_JUMP_PPM` | 60 |
-| CO₂ rises near passers-by take too long to count | `FUSION_PASSERBY_MARGIN_MS` | 60000 |
+| CO₂ rises near passers-by take too long to count | `FUSION_PASSERBY_MARGIN_MS` | 90000 (default 120000) |
 | Hold-off too long for demonstrations | `FUSION_HOLDOFF_MS` | 30000 (or type `a`) |
 | A different site altitude | `CO2_SENSOR_ALTITUDE_M` | metres above sea level |
 | Each tag needs its own name | `TAG_NODE_ID` | "TAG-02", ... |
