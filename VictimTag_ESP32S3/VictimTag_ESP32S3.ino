@@ -4,12 +4,15 @@
  *  High-Precision Real-Time Victim Detection in Structural Collapses
  *  Department of EEE, The Oxford College of Engineering, Bengaluru (VTU)
  * ---------------------------------------------------------------------------
- *  Module     : Victim-detection TAG - three-sensor fusion node (Phase 3)
- *  Version    : 1.0
+ *  Module     : Victim-detection TAG - three-sensor fusion node with Wi-Fi
+ *               FTM localization (Phase 3)
+ *  Version    : 1.1
  *  Controller : ESP32-S3-WROOM-1-N16R8
  *  IDE setup  : Board "ESP32S3 Dev Module", Flash Size "16MB (128Mb)",
  *               PSRAM "OPI PSRAM", Core Debug Level "None"
- *  Libraries  : none (ESP32 Arduino core only)
+ *               (the default partition scheme is fine)
+ *  Libraries  : none (ESP32 Arduino core only: Wire, WiFi, ESP-NOW, Preferences)
+ *  Anchors    : 3 or more ESP32-C3 boards running FTM_Anchor_ESP32C3
  * ---------------------------------------------------------------------------
  *  Wiring
  *    HLK-LD2410C radar : VCC -> 5 V   GND -> GND   TX -> GPIO 18   RX -> GPIO 17
@@ -38,8 +41,17 @@
  *    - Fusion: no single sensor can raise an alert on its own
  *    Every rejection is printed with its reason.
  *
+ *  Localization (Wi-Fi FTM, IEEE 802.11mc round-trip time)
+ *    The tag measures its distance to each ESP32-C3 anchor without joining a
+ *    network and works out its 2D floor position from 3 or more anchors. With
+ *    4 or more, an anchor whose path is blocked (its range too long) is left
+ *    out. Position + LPI + alerts go out by ESP-NOW every 2 s; any anchor on
+ *    USB passes them to the laptop map (BaseStation/VictimMap.html).
+ *    Commands: 'l' per-anchor ranges, 'k' calibration, '13' localization test.
+ *
  *  Tasks: I2C bus (MPU6050 500 Hz + SCD40 every 5 s) on core 1, radar UART
- *  on core 0, Fusion Core + reports + test menu in the Arduino loop.
+ *  and Wi-Fi localization on core 0, Fusion Core + reports + test menu in the
+ *  Arduino loop.
  *
  *  Serial Monitor at 115200 baud. Type 'h' for the validation test menu.
  * ===========================================================================
@@ -47,9 +59,14 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
+#include <Preferences.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_log.h"
+#include "esp_now.h"
+#include "esp_wifi.h"
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
 #error "This firmware targets the ESP32-S3-WROOM-1-N16R8. Select Tools > Board > ESP32S3 Dev Module."
@@ -137,6 +154,29 @@ static const uint32_t FUSION_ROTATION_MS     = 1000UL;   // sustained rotation =
 static const float    FUSION_HANDLING_DPS    = 45.0f;    // fast turn = handling
 static const uint32_t FUSION_FALL_LINK_MS    = 3000UL;   // a fall this soon after the first movement = its own tumble
 static const uint32_t FUSION_PASSERBY_MARGIN_MS = 120000UL; // a passer-by's breath may raise CO2 this long
+
+// ---------- Localization: Wi-Fi FTM to the ESP32-C3 anchors (FTM_Anchor_ESP32C3) ----------
+static const bool     LOC_ENABLED            = true;     // false: no Wi-Fi, no position, no radio packet
+static const uint8_t  LOC_CHANNEL            = 1;        // the anchors' Wi-Fi channel ('ch' on each anchor)
+static const char *const LOC_SSID_PREFIX     = "VTA";    // anchors are named VTA<n>_<x>_<y>_<h> (cm)
+static const uint32_t LOC_SCAN_MS            = 30000UL;  // look for anchors this often
+static const uint32_t LOC_RESCAN_MS          = 5000UL;   // ... this often while fewer than 3 are known
+static const uint32_t LOC_SCAN_DWELL_MS      = 120UL;    // listening time on the channel per scan
+static const uint32_t LOC_ANCHOR_LOST_MS     = 95000UL;  // anchor missing from the scans this long -> dropped
+static const uint8_t  FTM_FRAMES             = 16;       // frames per FTM measurement (16, 24, 32 or 64)
+static const uint16_t FTM_BURST_PERIOD       = 2;        // x 100 ms between bursts
+static const uint32_t FTM_TIMEOUT_MS         = 1500UL;   // no FTM report this long -> no answer
+static const float    LOC_TAG_HEIGHT_M       = 0.2f;     // tag antenna height above the floor
+static const uint8_t  LOC_RANGE_WINDOW       = 5;        // median of the last ranges to each anchor
+static const uint32_t LOC_RANGE_MAX_AGE_MS   = 10000UL;  // older ranges are not used
+static const float    LOC_OUTLIER_M          = 1.5f;     // an anchor this much too far is left out (blocked path)
+static const float    LOC_MAX_GDOP           = 3.0f;     // weaker anchor geometry is flagged
+static const float    LOC_MIN_ERR_M          = 0.3f;     // floor of the +/- accuracy estimate
+static const float    LOC_SMOOTH_S           = 10.0f;    // position smoothing time constant (s)
+static const float    LOC_JUMP_M             = 3.0f;     // a jump this large needs two fixes to be believed
+static const uint32_t LOC_FIX_MAX_AGE_MS     = 30000UL;  // no new fix this long -> position lost
+static const uint8_t  LOC_CAL_SAMPLES        = 20;       // ranges taken by 'k' (calibration)
+static const uint32_t RADIO_PERIOD_MS        = 2000UL;   // ESP-NOW packet to the anchors
 
 // ------------- IMU CONFIGURATION (identical to MPU6050_ESP32S3 v2.1) -------------
 // ---------- Hardware and reporting ----------
@@ -1772,7 +1812,16 @@ enum TagEventType : uint8_t {
   TEV_TAG_STATE,                     // count = new TagState, v1 = hold-off seconds
   TEV_ALERT_ON,                      // count = LPI, v1 = component bit mask, v2 = radar distance m
   TEV_ALERT_OFF,                     // v1 = seconds the alert was active; reason TR_NONE = LPI low, TR_HANDLED
-  TEV_FUSION_IGNORED                 // reason, v1 per reason
+  TEV_FUSION_IGNORED,                // reason, v1 per reason
+  TEV_LOC_READY,                     // Wi-Fi started for ranging, count = channel
+  TEV_LOC_WIFI_FAIL,                 // Wi-Fi or ESP-NOW could not start
+  TEV_LOC_ANCHORS,                   // anchors found changed: count = now, v1 = before
+  TEV_LOC_DUPLICATE,                 // two anchors share a number: count = id
+  TEV_LOC_FIX_ON,                    // position found: v1 = x m, v2 = y m, v3 = +/- m, count = anchors used
+  TEV_LOC_FIX_LOST,                  // no position for LOC_FIX_MAX_AGE_MS; count = 1: tag being moved
+  TEV_LOC_OUTLIER,                   // anchor left out (blocked path): count = id, v1 = its residual m
+  TEV_LOC_CAL_DONE,                  // count = anchor id (0 = all cleared), v1 = offset m, v2 = measured m, v3 = samples
+  TEV_LOC_CAL_FAILED                 // count = anchor id, v1 = ranges obtained
 };
 
 enum TagReason : uint8_t {
@@ -3333,6 +3382,417 @@ private:
   RadarAck ack_ = {};
   uint32_t errors_ = 0, frames_ = 0;
 };
+
+// =========================== LOCALIZATION ENGINE ===========================
+// Wi-Fi FTM (IEEE 802.11mc round-trip time) gives the distance from the tag to
+// each ESP32-C3 anchor; with three or more anchors at known floor positions
+// the tag works out its own 2D position. The anchors advertise their number
+// and position in their Wi-Fi name: VTA<id>_<x>_<y>_<h>, in centimetres.
+static const uint8_t LOC_MAX_ANCHOR_ID = 9;    // anchors 1-9
+static const uint8_t LOC_MAX_ANCHORS   = 6;    // used at once (and carried in the radio packet)
+static const float   LOC_LINE_M        = 0.3f; // anchors closer than this to one straight line: mirror ambiguity
+
+static_assert(LOC_RANGE_WINDOW >= 1 && LOC_RANGE_WINDOW <= 15, "LOC_RANGE_WINDOW must be 1-15");
+
+struct AnchorInfo {
+  uint8_t id;                        // 1-9
+  float   x, y, z;                   // m; z = antenna height above the floor
+};
+
+struct AnchorSsid {
+  // "VTA3_450_600_120" -> anchor 3 at x 4.50 m, y 6.00 m, 1.20 m high. False
+  // for anything else, including an anchor not set up yet (number 0).
+  static bool parse(const char *ssid, AnchorInfo &a) {
+    const size_t pre = strlen(LOC_SSID_PREFIX);
+    if (ssid == nullptr || strncmp(ssid, LOC_SSID_PREFIX, pre) != 0) return false;
+    const char *p = ssid + pre;
+    if (*p < '1' || *p > '0' + LOC_MAX_ANCHOR_ID) return false;
+    const uint8_t id = (uint8_t)(*p - '0');
+    p++;
+    long v[3];
+    for (uint8_t i = 0; i < 3; i++) {
+      if (*p != '_') return false;
+      p++;
+      if (!(*p == '-' || (*p >= '0' && *p <= '9'))) return false;
+      char *end = nullptr;
+      v[i] = strtol(p, &end, 10);
+      if (end == p || v[i] < -32768 || v[i] > 32767) return false;
+      p = end;
+    }
+    if (*p != '\0') return false;
+    a.id = id;
+    a.x = v[0] / 100.0f;
+    a.y = v[1] / 100.0f;
+    a.z = v[2] / 100.0f;
+    return true;
+  }
+};
+
+// The last LOC_RANGE_WINDOW ranges to one anchor: their median (robust to the
+// odd reflection) and their spread.
+class RangeFilter {
+public:
+  void reset() { count_ = 0; head_ = 0; }
+  void add(float m) {
+    buf_[head_] = m;
+    head_ = (uint8_t)((head_ + 1) % LOC_RANGE_WINDOW);
+    if (count_ < LOC_RANGE_WINDOW) count_++;
+  }
+  uint8_t count() const { return count_; }
+  float median() const {
+    float v[LOC_RANGE_WINDOW];
+    return sorted(v) ? middle(v, count_) : 0.0f;
+  }
+  // Median absolute deviation, scaled to a standard deviation (m).
+  float spread() const {
+    float v[LOC_RANGE_WINDOW];
+    if (!sorted(v)) return 0.0f;
+    const float m = middle(v, count_);
+    for (uint8_t i = 0; i < count_; i++) v[i] = fabsf(v[i] - m);
+    sortValues(v, count_);
+    return 1.4826f * middle(v, count_);
+  }
+
+private:
+  bool sorted(float *v) const {
+    if (count_ == 0) return false;
+    for (uint8_t i = 0; i < count_; i++) v[i] = buf_[i];
+    sortValues(v, count_);
+    return true;
+  }
+  static void sortValues(float *v, uint8_t n) {
+    for (uint8_t i = 1; i < n; i++) {
+      const float key = v[i];
+      int j = (int)i - 1;
+      while (j >= 0 && v[j] > key) {
+        v[j + 1] = v[j];
+        j--;
+      }
+      v[j + 1] = key;
+    }
+  }
+  static float middle(const float *v, uint8_t n) { return (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]); }
+
+  float   buf_[LOC_RANGE_WINDOW] = {};
+  uint8_t count_ = 0, head_ = 0;
+};
+
+struct LocRange {
+  float x, y;                        // anchor floor position (m)
+  float r;                           // horizontal range to it (m)
+  float sigma;                       // its uncertainty (m)
+};
+
+struct LocFix {
+  bool    valid, poorGeometry;
+  float   x, y, err;                 // m; err = +/- estimate
+  float   gdop, rms;                 // geometry factor, residual RMS (m)
+  uint8_t used;                      // anchors in the solution
+  int8_t  outlier;                   // input index left out as a blocked path, -1 = none
+  float   outlierResidual;           // m
+};
+
+class LocSolver {
+public:
+  // FTM measures the straight line to the anchor; the floor distance follows
+  // from the height difference.
+  static float horizontalRange(float slant, float dz) {
+    const float h2 = slant * slant - dz * dz;
+    return h2 > 0.01f ? sqrtf(h2) : 0.1f;
+  }
+
+  // 2D position from three or more ranges. With four or more, one anchor that
+  // disagrees with all the others (a blocked, reflected path) is left out.
+  static void solve(const LocRange *in, uint8_t n, LocFix &fix) {
+    fix.valid = false;
+    fix.poorGeometry = false;
+    fix.x = fix.y = fix.err = fix.gdop = fix.rms = 0.0f;
+    fix.used = 0;
+    fix.outlier = -1;
+    fix.outlierResidual = 0.0f;
+    if (n < 3) return;
+    float x, y, rms, gdop, line;
+    if (!fit(in, n, -1, x, y, rms, gdop, line)) return;
+    uint8_t used = n;
+    float ambiguity = 0.0f;             // m between two equally good explanations
+    if (n >= 4) {
+      // Leave each anchor out in turn. A blocked path only makes a range
+      // longer, so an anchor is a candidate when it measures more than
+      // LOC_OUTLIER_M beyond what the others place it at; the candidate whose
+      // removal leaves the most consistent fix is left out. Two candidates
+      // can both fit (the blocked range then matches the mirror point of two
+      // other anchors): the +/- is widened to cover the other one as well.
+      int best = -1;
+      float bx = 0, by = 0, brms = 0, bgdop = 0, bline = 0, res = 0;
+      float candX[LOC_MAX_ANCHORS], candY[LOC_MAX_ANCHORS];
+      uint8_t cands = 0;
+      for (uint8_t k = 0; k < n && k < LOC_MAX_ANCHORS; k++) {
+        float xk, yk, rk, gk, lk;
+        if (!fit(in, n, k, xk, yk, rk, gk, lk)) continue;
+        const float excess = in[k].r - hypotf(xk - in[k].x, yk - in[k].y);
+        if (excess <= LOC_OUTLIER_M || rk >= 0.5f * LOC_OUTLIER_M || gk > LOC_MAX_GDOP) continue;
+        candX[cands] = xk;
+        candY[cands++] = yk;
+        if (best >= 0 && rk >= brms) continue;
+        best = k;
+        bx = xk;
+        by = yk;
+        brms = rk;
+        bgdop = gk;
+        bline = lk;
+        res = excess;
+      }
+      if (best >= 0) {
+        for (uint8_t c = 0; c < cands; c++) {
+          const float apart = hypotf(candX[c] - bx, candY[c] - by);
+          if (apart > ambiguity) ambiguity = apart;
+        }
+        x = bx;
+        y = by;
+        rms = brms;
+        gdop = bgdop;
+        line = bline;
+        used = (uint8_t)(n - 1);
+        fix.outlier = (int8_t)best;
+        fix.outlierResidual = res;
+      }
+    }
+    float sigma = 0.0f;
+    uint8_t m = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      if ((int)i == fix.outlier) continue;
+      sigma += in[i].sigma;
+      m++;
+    }
+    sigma = m ? sigma / m : 0.0f;
+    fix.valid = true;
+    fix.x = x;
+    fix.y = y;
+    fix.rms = rms;
+    fix.gdop = gdop;
+    fix.used = used;
+    // Anchors on one line cannot tell the position from its mirror image.
+    fix.poorGeometry = gdop > LOC_MAX_GDOP || line < LOC_LINE_M;
+    float e = gdop * (rms > sigma ? rms : sigma);
+    if (ambiguity > e) e = ambiguity;
+    fix.err = e > LOC_MIN_ERR_M ? e : LOC_MIN_ERR_M;
+  }
+
+private:
+  // Linear least-squares start, then weighted Gauss-Newton on the ranges.
+  // `skip` = an input left out (-1 = none); `line` = how far the anchors are
+  // from lying on one straight line (m). False if no position can be formed.
+  static bool fit(const LocRange *in, uint8_t n, int skip, float &x, float &y, float &rms, float &gdop, float &line) {
+    int ref = -1;
+    double cx = 0.0, cy = 0.0;
+    uint8_t m = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      if ((int)i == skip) continue;
+      if (ref < 0) ref = i;
+      cx += in[i].x;
+      cy += in[i].y;
+      m++;
+    }
+    if (m < 3) return false;
+    cx /= m;
+    cy /= m;
+    // Spread of the anchors across their main axis, and that axis' normal.
+    double sxx = 0, sxy = 0, syy = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      if ((int)i == skip) continue;
+      const double dx = in[i].x - cx, dy = in[i].y - cy;
+      sxx += dx * dx;
+      sxy += dx * dy;
+      syy += dy * dy;
+    }
+    sxx /= m;
+    sxy /= m;
+    syy /= m;
+    const double half = 0.5 * (sxx + syy), q = sqrt(0.25 * (sxx - syy) * (sxx - syy) + sxy * sxy);
+    const double minorVar = half - q > 0.0 ? half - q : 0.0;
+    double nx = sxx <= syy ? 1.0 : 0.0, ny = sxx <= syy ? 0.0 : 1.0;
+    if (fabs(sxy) > 1e-9) {
+      nx = sxy;
+      ny = (half - q) - sxx;
+      const double len = sqrt(nx * nx + ny * ny);
+      nx /= len;
+      ny /= len;
+    }
+    // Subtracting the reference anchor's circle gives linear equations.
+    double a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+    const LocRange &r0 = in[ref];
+    for (uint8_t i = 0; i < n; i++) {
+      if ((int)i == skip || (int)i == ref) continue;
+      const double ax = 2.0 * (in[i].x - r0.x), ay = 2.0 * (in[i].y - r0.y);
+      const double b = (double)r0.r * r0.r - (double)in[i].r * in[i].r + (double)in[i].x * in[i].x -
+                       (double)r0.x * r0.x + (double)in[i].y * in[i].y - (double)r0.y * r0.y;
+      a11 += ax * ax;
+      a12 += ax * ay;
+      a22 += ay * ay;
+      b1 += ax * b;
+      b2 += ay * b;
+    }
+    const double det0 = a11 * a22 - a12 * a12;
+    double px = cx + nx, py = cy + ny;  // anchors on a line: start 1 m to one side of it
+    if (fabs(det0) > 1e-6 * (a11 + a22 + 1e-9) * (a11 + a22 + 1e-9)) {
+      px = (a22 * b1 - a12 * b2) / det0;
+      py = (a11 * b2 - a12 * b1) / det0;
+    }
+    for (uint8_t it = 0; it < 20; it++) {
+      double h11 = 0, h12 = 0, h22 = 0, g1 = 0, g2 = 0;
+      for (uint8_t i = 0; i < n; i++) {
+        if ((int)i == skip) continue;
+        const double dx = px - in[i].x, dy = py - in[i].y;
+        double d = sqrt(dx * dx + dy * dy);
+        if (d < 1e-3) d = 1e-3;
+        const double ux = dx / d, uy = dy / d, res = d - in[i].r;
+        const double s = in[i].sigma > 0.05f ? in[i].sigma : 0.05;
+        const double w = 1.0 / (s * s);
+        h11 += w * ux * ux;
+        h12 += w * ux * uy;
+        h22 += w * uy * uy;
+        g1 += w * ux * res;
+        g2 += w * uy * res;
+      }
+      const double det = h11 * h22 - h12 * h12;
+      if (det < 1e-12) break;
+      double sx = -(h22 * g1 - h12 * g2) / det, sy = -(h11 * g2 - h12 * g1) / det;
+      const double step = sqrt(sx * sx + sy * sy);
+      if (step > 5.0) {                 // weak geometry: no wild jumps
+        sx *= 5.0 / step;
+        sy *= 5.0 / step;
+      }
+      px += sx;
+      py += sy;
+      if (sx * sx + sy * sy < 1e-8) break;
+    }
+    // Residuals and the geometry factor of the anchors as seen from the fix.
+    double sum = 0, j11 = 0, j12 = 0, j22 = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      if ((int)i == skip) continue;
+      const double dx = px - in[i].x, dy = py - in[i].y;
+      double d = sqrt(dx * dx + dy * dy);
+      if (d < 1e-3) d = 1e-3;
+      const double res = d - in[i].r;
+      sum += res * res;
+      j11 += (dx / d) * (dx / d);
+      j12 += (dx / d) * (dy / d);
+      j22 += (dy / d) * (dy / d);
+    }
+    const double detJ = j11 * j22 - j12 * j12;
+    if (!isfinite(px) || !isfinite(py)) return false;
+    x = (float)px;
+    y = (float)py;
+    rms = (float)sqrt(sum / m);
+    gdop = detJ > 1e-9 ? (float)sqrt((j11 + j22) / detJ) : 99.0f;
+    line = (float)sqrt(minorVar);
+    return true;
+  }
+};
+
+// Smooths the fixes of a still tag; starts again when the tag is handled, and
+// follows a real move once two fixes in a row agree on it.
+class LocTracker {
+public:
+  void reset() {
+    have_ = false;
+    jumps_ = 0;
+  }
+  void update(const LocFix &f, uint32_t now) {
+    if (!f.valid) return;
+    if (have_ && hypotf(f.x - x_, f.y - y_) > LOC_JUMP_M && ++jumps_ < 2) return;
+    if (!have_ || jumps_ >= 2) {
+      have_ = true;
+      x_ = f.x;
+      y_ = f.y;
+      err_ = f.err;
+    } else {
+      const float dt = Elapsed::ms(now, lastMs_) / 1000.0f;
+      const float a = dt / (dt + LOC_SMOOTH_S);
+      x_ += a * (f.x - x_);
+      y_ += a * (f.y - y_);
+      err_ += a * (f.err - err_);
+    }
+    jumps_ = 0;
+    used_ = f.used;
+    poor_ = f.poorGeometry;
+    lastMs_ = now;
+  }
+  bool valid(uint32_t now) const { return have_ && Elapsed::ms(now, lastMs_) <= LOC_FIX_MAX_AGE_MS; }
+  float x() const { return x_; }
+  float y() const { return y_; }
+  float err() const { return err_; }
+  uint8_t used() const { return used_; }
+  bool poorGeometry() const { return poor_; }
+
+private:
+  bool     have_ = false, poor_ = false;
+  uint8_t  jumps_ = 0, used_ = 0;
+  float    x_ = 0.0f, y_ = 0.0f, err_ = 0.0f;
+  uint32_t lastMs_ = 0;
+};
+
+// ---- RADIO PACKET (the tag sends it by ESP-NOW; FTM_Anchor_ESP32C3 has the same copy) ----
+static const uint8_t RADIO_VERSION = 1;
+
+enum LocState : uint8_t {
+  LOC_OFF,                           // disabled in the configuration
+  LOC_NO_ANCHORS,                    // no anchor found on the channel
+  LOC_SEARCHING,                     // fewer than 3 anchors answering
+  LOC_FIX,                           // position known
+  LOC_POOR_GEOMETRY,                 // position known, anchors badly placed for it
+  LOC_WIFI_FAIL                      // Wi-Fi or ESP-NOW did not start
+};
+
+static const uint16_t RP_ALERT      = 0x0001;
+static const uint16_t RP_LATCHED    = 0x0002;   // alert kept through a fall
+static const uint16_t RP_RADAR_OK   = 0x0004;
+static const uint16_t RP_PRESENCE   = 0x0008;
+static const uint16_t RP_BREATHING  = 0x0010;
+static const uint16_t RP_CO2_OK     = 0x0020;
+static const uint16_t RP_CO2_RISE   = 0x0040;
+static const uint16_t RP_IMU_OK     = 0x0080;
+static const uint16_t RP_IMU_MOVE   = 0x0100;
+static const uint16_t RP_VIBRATION  = 0x0200;
+static const uint16_t RP_SHIFT      = 0x0400;
+static const uint16_t RP_COLLAPSE   = 0x0800;
+
+static const uint8_t RA_FRESH   = 0x01;          // ranged recently
+static const uint8_t RA_USED    = 0x02;          // in the position fix
+static const uint8_t RA_OUTLIER = 0x04;          // left out: blocked path
+
+struct __attribute__((packed)) RadioAnchor {
+  uint8_t  id;
+  int16_t  xCm, yCm, zCm;
+  uint16_t rangeCm;                  // filtered range along the floor, 0 = none
+  int8_t   rssi;                     // dBm, 0 = unknown
+  uint8_t  flags;                    // RA_*
+};
+
+struct __attribute__((packed)) TagRadioPacket {
+  char     magic[2];                 // "VT"
+  uint8_t  version, size;            // RADIO_VERSION, sizeof(TagRadioPacket)
+  char     node[8];                  // tag name, zero padded
+  uint16_t seq;
+  uint32_t uptimeS;
+  uint8_t  state, lpi, components;   // TagState, 0-100, LPI_BIT_* mask
+  uint8_t  locState;                 // LocState
+  uint16_t flags;                    // RP_*
+  uint16_t targetCm;                 // radar distance to the person, 0 = none
+  uint16_t breathBpm10;              // breaths/min x 10, 0 = none
+  uint16_t co2Ppm;
+  int16_t  tempC10;
+  uint8_t  rhPct, co2Band;
+  int16_t  xCm, yCm;                 // tag position
+  uint16_t errCm;                    // +/- accuracy
+  uint8_t  used, anchorCount;
+  RadioAnchor anchors[LOC_MAX_ANCHORS];
+};
+// ---- END RADIO PACKET ----
+
+static_assert(sizeof(RadioAnchor) == 11, "radio anchor layout");
+static_assert(sizeof(TagRadioPacket) == 42 + 11 * LOC_MAX_ANCHORS, "radio packet layout");
+static_assert(sizeof(TagRadioPacket) <= 250, "ESP-NOW payload limit");
 // ========================== END OF DETECTION ENGINE ==========================
 
 // ============================== HARDWARE LAYER ==============================
@@ -3388,9 +3848,14 @@ static const uint32_t LD_SLOW_RETRY_MS      = 30000;  // after repeated configur
 static const uint32_t LD_RESTART_MS         = 2000;   // radar reboot after a resolution change
 static const uint8_t  LD_MAX_ENG_ATTEMPTS   = 3;      // then stay in basic mode (presence only)
 
+// ---------- Localization ----------
+static const uint8_t  BROADCAST_MAC[6]  = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   // ESP-NOW to every anchor
+static const uint8_t  FTM_NO_ANSWER     = 0xFF;   // AnchorTrack.lastStatus: no FTM report came back
+
 static const uint32_t TEST_COUNTDOWN_S  = 3;
 static const uint32_t TEST_FINALISE_MS  = 3000;
-static const uint8_t  SCENARIO_COUNT    = 12;
+static const uint8_t  SCENARIO_COUNT    = 13;
+static const uint16_t LOC_TEST_SAMPLES  = 240;    // T13 positions kept for the spread
 
 struct RawFrame {
   int16_t ax, ay, az, temp, gx, gy, gz;
@@ -3462,12 +3927,12 @@ struct RadarSnapshot {
   RadarHealth health;
 };
 
-// Hand-off for the Phase 3 uplink (RFM95W LoRa) and localisation (DWM1000 UWB).
+// Everything the uplink needs (sent by ESP-NOW as TagRadioPacket; a LoRa link can carry the same).
 struct TagPacket {
   const char *nodeId;
   uint32_t uptimeS;
   uint8_t  state, lpi, components;
-  bool     alert;
+  bool     alert, alertLatched;
   bool     radarOk, presence, breathing;
   float    targetDistM, breathBpm;
   bool     co2Ok, co2Rise;
@@ -3475,6 +3940,44 @@ struct TagPacket {
   float    co2RatePpmMin, tempC, rhPct;
   uint8_t  co2Band;
   bool     imuOk, imuMovement, vibration, structuralShift, collapse;
+  uint8_t  locState;                  // LocState
+  bool     locFix;
+  float    xM, yM, locErrM;           // tag position on the floor and its +/- (m)
+  uint8_t  locAnchors;                // anchors in the fix
+};
+
+struct AnchorTrack {                  // owned by the localization task
+  bool        known;                  // seen in a recent scan
+  AnchorInfo  info;
+  uint8_t     mac[6];
+  int8_t      scanRssi, ftmRssi;      // dBm, 0 = unknown
+  uint32_t    seenMs, rangeMs;        // last scan sighting, last good range (0 = none)
+  RangeFilter filter;                 // ranges after the calibration offset
+  uint32_t    ok, failed;
+  uint8_t     lastStatus;             // wifi_ftm_status_t, or FTM_NO_ANSWER
+  bool        used, outlier;          // in the last fix / left out of it
+};
+
+struct AnchorView {                   // copy shown in reports and sent by radio
+  uint8_t  id;
+  float    x, y, z;
+  int8_t   rssi;
+  float    rangeM;                    // filtered straight-line range, 0 = none
+  float    floorM;                    // the same along the floor (height taken out), 0 = none
+  bool     fresh, used, outlier;
+  uint32_t ok, failed;
+  uint8_t  lastStatus;
+};
+
+struct LocSnapshot {
+  uint8_t    state;                   // LocState
+  uint8_t    anchorCount;
+  AnchorView anchors[LOC_MAX_ANCHORS];
+  bool       fix, poorGeometry;
+  bool       moving;                  // tag being handled: position restarts once it is placed
+  float      x, y, err;
+  uint8_t    used;
+  uint32_t   solveSeq, scans, radioSent, radioFailed;
 };
 
 enum TestPhase : uint8_t {
@@ -3485,11 +3988,12 @@ enum TestPhase : uint8_t {
 
 enum ScenarioId : uint8_t {
   SC_BASELINE, SC_PLACEMENT, SC_PASSER_BY, SC_STILL_PERSON, SC_CO2_VOID, SC_BREATH_PUFF,
-  SC_TAPPING, SC_FAST_KNOCKING, SC_VIBRATION, SC_FULL_VICTIM, SC_SAFETY, SC_RADAR_FAULT
+  SC_TAPPING, SC_FAST_KNOCKING, SC_VIBRATION, SC_FULL_VICTIM, SC_SAFETY, SC_RADAR_FAULT, SC_LOCATION
 };
 
 static const uint8_t NEED_RADAR = 0x01;   // the scenario needs a responding radar
 static const uint8_t NEED_CO2   = 0x02;   // ... a running, warmed-up CO2 sensor
+static const uint8_t NEED_LOC   = 0x04;   // ... 3 or more anchors answering
 
 struct ScenarioDef {
   const char *key;
@@ -3522,6 +4026,20 @@ struct TestContext {
   bool         alertSeen, co2PtsSeen, accumulationSeen, presenceSeen, breathingSeen;
   bool         alertAtGo, co2RunningAtGo, presenceAtGo, breathingAtGo;
   bool         sensorLost;            // a sensor the scenario needs stopped during the window
+  // T13 localization: position updates in the window and the fixes among them
+  uint32_t     locUpdates, locFixes, lastSolveSeq;
+  uint8_t      locMaxUsed;
+  uint16_t     locSamples;
+  float        locX[LOC_TEST_SAMPLES], locY[LOC_TEST_SAMPLES];
+  bool         truthGiven;            // '13 x y': the tape-measured spot
+  float        truthX, truthY;
+};
+
+struct LocStats {                     // T13 result
+  float fixPct;                       // updates with a fix from 3+ anchors (%)
+  float meanX, meanY;                 // mean position (m)
+  float spread95;                     // radius around the mean holding 95 % of the fixes (m)
+  float error;                        // mean position to the true spot (m), when given
 };
 
 static const ScenarioDef SCENARIOS[SCENARIO_COUNT] = {
@@ -3563,7 +4081,12 @@ static const ScenarioDef SCENARIOS[SCENARIO_COUNT] = {
    "Shift or collapse safety alert; no victim alert", 30000UL, true, 0},
   {"radar_fault", "Radar fault and auto-recovery",
    "Disconnect the radar TX wire (GPIO 18) for ~5 s, then reconnect it.",
-   "Radar fault detected and recovered; IMU and CO2 keep running", 40000UL, false, NEED_RADAR}
+   "Radar fault detected and recovered; IMU and CO2 keep running", 40000UL, false, NEED_RADAR},
+  {"location", "Localization (Wi-Fi FTM to the anchors)",
+   "Put the tag down at a spot among the anchors and leave it still for the whole test. Type '13 x y' with the "
+   "tape-measured position in metres to check the error as well.",
+   "A position from 3+ anchors in >= 80 % of updates, 95 % of them within 1.0 m (error <= 1.5 m if x y given)",
+   60000UL, false, NEED_LOC}
 };
 
 static ImuDetector       g_detector;
@@ -3601,7 +4124,14 @@ static uint32_t          g_infoLastMs = 0;
 static uint32_t          g_infoSuppressed = 0;
 static bool              g_infoStarted = false;
 static bool              g_gateView = false;
-static char              g_cmdBuf[16];
+static LocSnapshot       g_locSnap;
+static portMUX_TYPE      g_locMux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t g_ftmDone = nullptr;    // given by the FTM report event
+static volatile uint8_t  g_calAnchor = 0;        // 'k': anchor to calibrate (0 = none)
+static volatile float    g_calMetres = 0.0f;     // ... at this tape-measured distance
+static volatile bool     g_calClear = false;     // 'k clear'
+static bool              g_locDetail = false;    // 'l': per-anchor lines in the report
+static char              g_cmdBuf[24];
 static uint8_t           g_cmdLen = 0;
 static uint32_t          g_cmdLastMs = 0;
 static bool              g_cmdEol = false;   // the terminal sends a line ending with Enter
@@ -4459,14 +4989,28 @@ static void fusionTask(void *param) {
   }
 }
 
-// Everything the uplink needs in one structure (Phase 3: LoRa packet, UWB position).
+static void publishLocSnapshot(const LocSnapshot &ls) {
+  portENTER_CRITICAL(&g_locMux);
+  g_locSnap = ls;
+  portEXIT_CRITICAL(&g_locMux);
+}
+
+static void readLocSnapshot(LocSnapshot &out) {
+  portENTER_CRITICAL(&g_locMux);
+  out = g_locSnap;
+  portEXIT_CRITICAL(&g_locMux);
+}
+
+// Everything the uplink needs in one structure (sent as TagRadioPacket).
 TagPacket tagFusionPacket() {
   ImuSnapshot is;
   Co2Snapshot cs;
   RadarSnapshot rs;
+  LocSnapshot ls;
   readImuSnapshot(is);
   readCo2Snapshot(cs);
   readRadarSnapshot(rs);
+  readLocSnapshot(ls);
   const uint32_t now = millis();
   FusionStatus fs;
   readFusionSnapshot(fs);
@@ -4477,6 +5021,7 @@ TagPacket tagFusionPacket() {
   p.lpi             = fs.lpi;
   p.components      = fs.components;
   p.alert           = fs.alert;
+  p.alertLatched    = fs.alertLatched;
   p.radarOk         = rs.health.responding;
   p.presence        = rs.status.presence;
   p.breathing       = rs.status.breathing;
@@ -4494,10 +5039,397 @@ TagPacket tagFusionPacket() {
   p.vibration       = p.imuOk && is.status.vibration;
   p.structuralShift = p.imuOk && is.status.shiftFlag;
   p.collapse        = p.imuOk && is.status.collapseFlag;
+  p.locState        = ls.state;
+  p.locFix          = ls.fix;
+  p.xM              = ls.fix ? ls.x : 0.0f;
+  p.yM              = ls.fix ? ls.y : 0.0f;
+  p.locErrM         = ls.fix ? ls.err : 0.0f;
+  p.locAnchors      = ls.fix ? ls.used : 0;
   return p;
 }
 
-// ================= REPORT HELPERS =================
+// ================= LOCALIZATION (Wi-Fi FTM ranging + ESP-NOW radio, core 0) =================
+// The tag scans for the anchors, ranges them one after another with FTM (no
+// connection needed), solves its position and broadcasts the radio packet.
+struct FtmResult {                    // one measurement, as the Wi-Fi event reports it
+  uint8_t  mac[6];
+  uint8_t  status;                    // wifi_ftm_status_t
+  uint32_t distCm;                    // estimated straight-line distance
+  int8_t   rssi;                      // mean over the frames, 0 = unknown
+};
+
+static FtmResult g_ftmResult;
+static float     g_locOffsets[LOC_MAX_ANCHOR_ID + 1];   // m, per anchor ('k' calibration)
+
+// Runs in the Wi-Fi event task.
+static void onFtmReport(arduino_event_t *event) {
+  wifi_event_ftm_report_t *r = &event->event_info.wifi_ftm_report;
+  static wifi_ftm_report_entry_t entries[64];
+  FtmResult res;
+  memcpy(res.mac, r->peer_mac, 6);
+  res.status = (uint8_t)r->status;
+  res.distCm = r->dist_est;
+  res.rssi = 0;
+  uint8_t n = r->ftm_report_num_entries > 64 ? 64 : r->ftm_report_num_entries;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+  if (n == 0 || esp_wifi_ftm_get_report(entries, n) != ESP_OK) n = 0;
+#else
+  if (r->ftm_report_data != nullptr && n > 0) memcpy(entries, r->ftm_report_data, n * sizeof(entries[0]));
+  else n = 0;
+#endif
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
+  free(r->ftm_report_data);           // the driver's copy (NULL when the report API was used)
+  r->ftm_report_data = nullptr;
+#endif
+  if (n > 0) {
+    int32_t sum = 0;
+    for (uint8_t i = 0; i < n; i++) sum += entries[i].rssi;
+    res.rssi = (int8_t)(sum / n);
+  }
+  g_ftmResult = res;
+  xSemaphoreGive(g_ftmDone);
+}
+
+static bool locRadioStart() {
+  WiFi.persistent(false);
+  WiFi.onEvent(onFtmReport, ARDUINO_EVENT_WIFI_FTM_REPORT);
+  if (!WiFi.mode(WIFI_STA)) return false;
+  WiFi.disconnect();
+  WiFi.setSleep(false);               // no power save: FTM and ESP-NOW answer at once
+  if (esp_wifi_set_channel(LOC_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
+  if (esp_now_init() != ESP_OK) return false;
+  esp_now_peer_info_t peer;
+  memset(&peer, 0, sizeof(peer));
+  memcpy(peer.peer_addr, BROADCAST_MAC, 6);
+  peer.channel = LOC_CHANNEL;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  return esp_now_add_peer(&peer) == ESP_OK;
+}
+
+// Finds the anchors on LOC_CHANNEL from their Wi-Fi names.
+static void locScan(AnchorTrack *tracks, uint8_t &known) {
+  const uint32_t now = millis();
+  const int n = WiFi.scanNetworks(false, false, false, LOC_SCAN_DWELL_MS, LOC_CHANNEL);
+  bool seen[LOC_MAX_ANCHOR_ID + 1] = {};
+  for (int i = 0; i < n; i++) {
+    AnchorInfo info;
+    if (!AnchorSsid::parse(WiFi.SSID(i).c_str(), info)) continue;
+    const wifi_ap_record_t *rec = (const wifi_ap_record_t *)WiFi.getScanInfoByIndex(i);
+    if (rec != nullptr && !rec->ftm_responder) continue;
+    const uint8_t *mac = WiFi.BSSID(i);
+    const int rssi = WiFi.RSSI(i);
+    AnchorTrack &t = tracks[info.id];
+    if (seen[info.id]) {              // two anchors set to the same number: keep the stronger
+      postTagEvent(TEV_LOC_DUPLICATE, now, info.id, 0.0f, 0.0f);
+      if (rssi <= t.scanRssi) continue;
+    }
+    const bool moved = !t.known || memcmp(t.mac, mac, 6) != 0 || fabsf(t.info.x - info.x) > 0.01f ||
+                       fabsf(t.info.y - info.y) > 0.01f || fabsf(t.info.z - info.z) > 0.01f;
+    if (moved) {
+      t.filter.reset();
+      t.ok = t.failed = 0;
+      t.lastStatus = FTM_NO_ANSWER;
+      t.rangeMs = 0;
+    }
+    t.known = true;
+    t.info = info;
+    memcpy(t.mac, mac, 6);
+    t.scanRssi = (int8_t)rssi;
+    t.seenMs = now;
+    seen[info.id] = true;
+  }
+  WiFi.scanDelete();
+  const uint8_t before = known;
+  known = 0;
+  for (uint8_t id = 1; id <= LOC_MAX_ANCHOR_ID; id++) {
+    AnchorTrack &t = tracks[id];
+    if (t.known && Elapsed::ms(now, t.seenMs) > LOC_ANCHOR_LOST_MS) t.known = false;
+    if (t.known) known++;
+  }
+  if (known != before) postTagEvent(TEV_LOC_ANCHORS, now, known, before, 0.0f);
+}
+
+// One FTM measurement: the straight-line range in metres, before calibration.
+static bool locMeasure(AnchorTrack &t, float &rangeM) {
+  xSemaphoreTake(g_ftmDone, 0);       // drop a report that came in late
+  if (!WiFi.initiateFTM(FTM_FRAMES, FTM_BURST_PERIOD, LOC_CHANNEL, t.mac)) {
+    t.lastStatus = FTM_NO_ANSWER;
+    vTaskDelay(pdMS_TO_TICKS(100));
+    return false;
+  }
+  if (xSemaphoreTake(g_ftmDone, pdMS_TO_TICKS(FTM_TIMEOUT_MS)) != pdTRUE) {
+    esp_wifi_ftm_end_session();
+    t.lastStatus = FTM_NO_ANSWER;
+    return false;
+  }
+  const FtmResult r = g_ftmResult;
+  if (memcmp(r.mac, t.mac, 6) != 0) {
+    t.lastStatus = FTM_NO_ANSWER;
+    return false;
+  }
+  t.lastStatus = r.status;
+  if (r.status != FTM_STATUS_SUCCESS) return false;
+  if (r.rssi != 0) t.ftmRssi = r.rssi;
+  rangeM = r.distCm / 100.0f;
+  return true;
+}
+
+static void locLoadOffsets() {
+  Preferences prefs;
+  prefs.begin("vtag-loc", true);
+  for (uint8_t id = 1; id <= LOC_MAX_ANCHOR_ID; id++) {
+    char key[6];
+    snprintf(key, sizeof(key), "off%u", (unsigned)id);
+    g_locOffsets[id] = prefs.getFloat(key, 0.0f);
+  }
+  prefs.end();
+}
+
+// 'k <id> <m>': with the tag still, in line of sight, at a tape-measured
+// distance from the anchor, the median of LOC_CAL_SAMPLES ranges minus that
+// distance becomes the anchor's offset (stored in flash).
+static void locCalibrate(AnchorTrack *tracks) {
+  Preferences prefs;
+  if (g_calClear) {
+    g_calClear = false;
+    prefs.begin("vtag-loc", false);
+    prefs.clear();
+    prefs.end();
+    for (uint8_t id = 0; id <= LOC_MAX_ANCHOR_ID; id++) {
+      g_locOffsets[id] = 0.0f;
+      tracks[id].filter.reset();
+    }
+    postTagEvent(TEV_LOC_CAL_DONE, millis(), 0, 0.0f, 0.0f);
+    return;
+  }
+  const uint8_t id = g_calAnchor;
+  const float truth = g_calMetres;
+  g_calAnchor = 0;
+  if (id < 1 || id > LOC_MAX_ANCHOR_ID || !tracks[id].known) {
+    postTagEvent(TEV_LOC_CAL_FAILED, millis(), id, 0.0f, 0.0f);
+    return;
+  }
+  AnchorTrack &t = tracks[id];
+  float v[LOC_CAL_SAMPLES];
+  uint8_t got = 0;
+  for (uint8_t k = 0; k < 2 * LOC_CAL_SAMPLES && got < LOC_CAL_SAMPLES; k++) {
+    float m;
+    if (locMeasure(t, m)) v[got++] = m;
+  }
+  if (got < LOC_CAL_SAMPLES / 2) {
+    postTagEvent(TEV_LOC_CAL_FAILED, millis(), id, got, 0.0f);
+    return;
+  }
+  for (uint8_t i = 1; i < got; i++) {   // median
+    const float key = v[i];
+    int j = (int)i - 1;
+    while (j >= 0 && v[j] > key) {
+      v[j + 1] = v[j];
+      j--;
+    }
+    v[j + 1] = key;
+  }
+  const float med = (got & 1) ? v[got / 2] : 0.5f * (v[got / 2 - 1] + v[got / 2]);
+  g_locOffsets[id] = med - truth;
+  char key[6];
+  snprintf(key, sizeof(key), "off%u", (unsigned)id);
+  prefs.begin("vtag-loc", false);
+  prefs.putFloat(key, g_locOffsets[id]);
+  prefs.end();
+  t.filter.reset();
+  const TagEvent ev = {TEV_LOC_CAL_DONE, TR_NONE, millis(), id, g_locOffsets[id], med, (float)got};
+  xQueueSend(g_tagEvents, &ev, 0);
+}
+
+static void sendRadioPacket(LocSnapshot &ls) {
+  static uint16_t seq = 0;
+  const TagPacket t = tagFusionPacket();
+  TagRadioPacket p;
+  memset(&p, 0, sizeof(p));
+  p.magic[0] = 'V';
+  p.magic[1] = 'T';
+  p.version = RADIO_VERSION;
+  p.size = (uint8_t)sizeof(p);
+  strncpy(p.node, TAG_NODE_ID, sizeof(p.node));
+  p.seq = seq++;
+  p.uptimeS = t.uptimeS;
+  p.state = t.state;
+  p.lpi = t.lpi;
+  p.components = t.components;
+  p.locState = ls.state;
+  uint16_t f = 0;
+  if (t.alert) f |= RP_ALERT;
+  if (t.alertLatched) f |= RP_LATCHED;
+  if (t.radarOk) f |= RP_RADAR_OK;
+  if (t.radarOk && t.presence) f |= RP_PRESENCE;
+  if (t.radarOk && t.breathing) f |= RP_BREATHING;
+  if (t.co2Ok) f |= RP_CO2_OK;
+  if (t.co2Rise) f |= RP_CO2_RISE;
+  if (t.imuOk) f |= RP_IMU_OK;
+  if (t.imuMovement) f |= RP_IMU_MOVE;
+  if (t.vibration) f |= RP_VIBRATION;
+  if (t.structuralShift) f |= RP_SHIFT;
+  if (t.collapse) f |= RP_COLLAPSE;
+  p.flags = f;
+  p.targetCm = (t.radarOk && t.presence) ? (uint16_t)lroundf(t.targetDistM * 100.0f) : 0;
+  p.breathBpm10 = (uint16_t)lroundf(t.breathBpm * 10.0f);
+  p.co2Ppm = t.co2Ok ? t.co2Ppm : 0;
+  p.tempC10 = (int16_t)lroundf(t.tempC * 10.0f);
+  p.rhPct = (uint8_t)constrain(lroundf(t.rhPct), 0L, 100L);
+  p.co2Band = t.co2Band;
+  if (ls.fix) {
+    p.xCm = (int16_t)constrain(lroundf(ls.x * 100.0f), -32768L, 32767L);
+    p.yCm = (int16_t)constrain(lroundf(ls.y * 100.0f), -32768L, 32767L);
+    p.errCm = (uint16_t)constrain(lroundf(ls.err * 100.0f), 0L, 65535L);
+    p.used = ls.used;
+  }
+  p.anchorCount = ls.anchorCount;
+  for (uint8_t i = 0; i < ls.anchorCount; i++) {
+    const AnchorView &a = ls.anchors[i];
+    RadioAnchor &ra = p.anchors[i];
+    ra.id = a.id;
+    ra.xCm = (int16_t)lroundf(a.x * 100.0f);
+    ra.yCm = (int16_t)lroundf(a.y * 100.0f);
+    ra.zCm = (int16_t)lroundf(a.z * 100.0f);
+    ra.rangeCm = (uint16_t)constrain(lroundf(a.floorM * 100.0f), 0L, 65535L);
+    ra.rssi = a.rssi;
+    ra.flags = (a.fresh ? RA_FRESH : 0) | (a.used ? RA_USED : 0) | (a.outlier ? RA_OUTLIER : 0);
+  }
+  if (esp_now_send(BROADCAST_MAC, (const uint8_t *)&p, sizeof(p)) == ESP_OK) ls.radioSent++;
+  else ls.radioFailed++;
+}
+
+static void locTask(void *param) {
+  (void)param;
+  static AnchorTrack tracks[LOC_MAX_ANCHOR_ID + 1];
+  LocSnapshot ls;
+  memset(&ls, 0, sizeof(ls));
+  if (!locRadioStart()) {
+    ls.state = LOC_WIFI_FAIL;
+    publishLocSnapshot(ls);
+    postTagEvent(TEV_LOC_WIFI_FAIL, millis(), 0, 0.0f, 0.0f);
+    vTaskDelete(nullptr);
+    return;
+  }
+  locLoadOffsets();
+  postTagEvent(TEV_LOC_READY, millis(), LOC_CHANNEL, 0.0f, 0.0f);
+  ls.state = LOC_NO_ANCHORS;
+  publishLocSnapshot(ls);
+  LocTracker tracker;
+  uint8_t known = 0, next = 1;
+  uint32_t lastScanMs = 0, lastRadioMs = 0;
+  bool scanned = false, fixShown = false;
+  int8_t lastOutlierId = 0;
+  for (;;) {
+    if (g_calAnchor != 0 || g_calClear) locCalibrate(tracks);
+    uint32_t now = millis();
+    if (!scanned || Elapsed::ms(now, lastScanMs) >= LOC_SCAN_MS ||
+        (known < 3 && Elapsed::ms(now, lastScanMs) >= LOC_RESCAN_MS)) {
+      locScan(tracks, known);
+      scanned = true;
+      lastScanMs = millis();
+      ls.scans++;
+    }
+    // range the next known anchor (round robin)
+    uint8_t id = 0;
+    for (uint8_t k = 0; k < LOC_MAX_ANCHOR_ID && id == 0; k++) {
+      const uint8_t c = (uint8_t)((next - 1 + k) % LOC_MAX_ANCHOR_ID + 1);
+      if (tracks[c].known) id = c;
+    }
+    if (id != 0) {
+      AnchorTrack &t = tracks[id];
+      float m;
+      if (locMeasure(t, m)) {
+        float r = m - g_locOffsets[id];
+        t.filter.add(r > 0.0f ? r : 0.0f);
+        t.rangeMs = millis();
+        t.ok++;
+      } else {
+        t.failed++;
+      }
+      next = (uint8_t)(id % LOC_MAX_ANCHOR_ID + 1);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    now = millis();
+    // A handled tag is being moved: its position starts again.
+    FusionStatus fs;
+    readFusionSnapshot(fs);
+    ls.moving = fs.state == TAG_PLACING;
+    if (ls.moving) tracker.reset();
+    // Solve with the anchors ranged recently.
+    LocRange in[LOC_MAX_ANCHORS];
+    uint8_t ids[LOC_MAX_ANCHORS];
+    uint8_t n = 0;
+    for (uint8_t a = 1; a <= LOC_MAX_ANCHOR_ID; a++) {
+      AnchorTrack &t = tracks[a];
+      t.used = t.outlier = false;
+      if (!t.known || t.filter.count() == 0 || t.rangeMs == 0 || Elapsed::ms(now, t.rangeMs) > LOC_RANGE_MAX_AGE_MS)
+        continue;
+      if (n >= LOC_MAX_ANCHORS) break;
+      const float s = t.filter.spread();
+      in[n].x = t.info.x;
+      in[n].y = t.info.y;
+      in[n].r = LocSolver::horizontalRange(t.filter.median(), t.info.z - LOC_TAG_HEIGHT_M);
+      in[n].sigma = s > LOC_MIN_ERR_M ? s : LOC_MIN_ERR_M;
+      ids[n++] = a;
+    }
+    LocFix fix;
+    LocSolver::solve(in, n, fix);
+    if (fix.valid) {
+      for (uint8_t i = 0; i < n; i++) {
+        tracks[ids[i]].used = (int)i != fix.outlier;
+        tracks[ids[i]].outlier = (int)i == fix.outlier;
+      }
+      const int8_t outId = fix.outlier >= 0 ? (int8_t)ids[fix.outlier] : 0;
+      if (outId != 0 && outId != lastOutlierId) postTagEvent(TEV_LOC_OUTLIER, now, outId, fix.outlierResidual, 0.0f);
+      lastOutlierId = outId;
+      tracker.update(fix, now);
+    }
+    // Publish.
+    const bool fixNow = tracker.valid(now);
+    if (fixNow && !fixShown) {
+      const TagEvent ev = {TEV_LOC_FIX_ON, TR_NONE, now, tracker.used(), tracker.x(), tracker.y(), tracker.err()};
+      xQueueSend(g_tagEvents, &ev, 0);
+    }
+    if (!fixNow && fixShown) postTagEvent(TEV_LOC_FIX_LOST, now, ls.moving ? 1 : 0, 0.0f, 0.0f);
+    fixShown = fixNow;
+    ls.fix = fixNow;
+    ls.x = tracker.x();
+    ls.y = tracker.y();
+    ls.err = tracker.err();
+    ls.used = fixNow ? tracker.used() : 0;
+    ls.poorGeometry = fixNow && tracker.poorGeometry();
+    ls.state = known == 0 ? LOC_NO_ANCHORS : (!fixNow ? LOC_SEARCHING : (ls.poorGeometry ? LOC_POOR_GEOMETRY : LOC_FIX));
+    ls.solveSeq++;
+    ls.anchorCount = 0;
+    for (uint8_t a = 1; a <= LOC_MAX_ANCHOR_ID && ls.anchorCount < LOC_MAX_ANCHORS; a++) {
+      const AnchorTrack &t = tracks[a];
+      if (!t.known) continue;
+      AnchorView &v = ls.anchors[ls.anchorCount++];
+      v.id = a;
+      v.x = t.info.x;
+      v.y = t.info.y;
+      v.z = t.info.z;
+      v.rssi = t.ftmRssi != 0 ? t.ftmRssi : t.scanRssi;
+      v.fresh = t.filter.count() > 0 && t.rangeMs != 0 && Elapsed::ms(now, t.rangeMs) <= LOC_RANGE_MAX_AGE_MS;
+      v.rangeM = v.fresh ? t.filter.median() : 0.0f;
+      v.floorM = v.fresh ? LocSolver::horizontalRange(v.rangeM, t.info.z - LOC_TAG_HEIGHT_M) : 0.0f;
+      v.used = t.used;
+      v.outlier = t.outlier;
+      v.ok = t.ok;
+      v.failed = t.failed;
+      v.lastStatus = t.lastStatus;
+    }
+    if (Elapsed::ms(now, lastRadioMs) >= RADIO_PERIOD_MS) {
+      lastRadioMs = now;
+      sendRadioPacket(ls);
+    }
+    publishLocSnapshot(ls);
+  }
+}
+
 static const char *boolText(bool value) {
   return value ? "TRUE" : "FALSE";
 }
@@ -4830,6 +5762,30 @@ static void printImuEvent(const ImuEvent &ev) {
 }
 
 // ================= TAG EVENT MESSAGES =================
+static const char *locStateText(uint8_t s) {
+  switch (s) {
+    case LOC_OFF:           return "off";
+    case LOC_NO_ANCHORS:    return "no_anchors";
+    case LOC_SEARCHING:     return "searching";
+    case LOC_FIX:           return "fix";
+    case LOC_POOR_GEOMETRY: return "poor_geometry";
+    case LOC_WIFI_FAIL:     return "wifi_fail";
+    default:                return "?";
+  }
+}
+
+static const char *ftmStatusText(uint8_t s) {
+  switch (s) {
+    case FTM_STATUS_SUCCESS:       return "ok";
+    case FTM_STATUS_UNSUPPORTED:   return "FTM not supported by the anchor";
+    case FTM_STATUS_CONF_REJECTED: return "request rejected";
+    case FTM_STATUS_NO_RESPONSE:   return "no response";
+    case FTM_STATUS_FAIL:          return "failed";
+    case FTM_NO_ANSWER:            return "no answer";
+    default:                       return "error";
+  }
+}
+
 static const char *tagStateText(uint8_t s) {
   switch (s) {
     case TAG_STARTING: return "STARTING";
@@ -5064,6 +6020,54 @@ static void printTagEvent(const TagEvent &ev) {
                       ev.value2 + CO2_SUSTAIN_MS / 1000.0f);
       }
       break;
+    case TEV_LOC_READY:
+      Serial.printf("[LOC] Wi-Fi ready for FTM ranging on channel %lu - looking for anchors named %s<n>_x_y_h\n",
+                    (unsigned long)ev.count, LOC_SSID_PREFIX);
+      break;
+    case TEV_LOC_WIFI_FAIL:
+      Serial.println("[LOC] Wi-Fi / ESP-NOW did not start - localization off; detection keeps running");
+      break;
+    case TEV_LOC_ANCHORS:
+      if (ev.count == 0) {
+        Serial.printf("[LOC] No anchors found on channel %u - check that they are powered and set up "
+                      "(id + pos), on the same channel\n", (unsigned)LOC_CHANNEL);
+      } else {
+        Serial.printf("[LOC] Anchors found: %lu (was %.0f)%s\n", (unsigned long)ev.count, ev.value1,
+                      ev.count < 3 ? " - 3 are needed for a position" : "");
+      }
+      break;
+    case TEV_LOC_DUPLICATE:
+      Serial.printf("[LOC] Two anchors are set to number %lu - give each anchor its own number ('id' on the anchor)\n",
+                    (unsigned long)ev.count);
+      break;
+    case TEV_LOC_FIX_ON:
+      Serial.printf("[LOC] POSITION: x %.2f m, y %.2f m (+/- %.1f m) from %lu anchors\n", ev.value1, ev.value2,
+                    ev.value3, (unsigned long)ev.count);
+      break;
+    case TEV_LOC_FIX_LOST:
+      if (ev.count == 1) Serial.println("[LOC] Position cleared: the tag is being moved - a new one follows once it is placed");
+      else Serial.printf("[LOC] Position lost - fewer than 3 anchors answered for %.0f s\n", LOC_FIX_MAX_AGE_MS / 1000.0f);
+      break;
+    case TEV_LOC_OUTLIER:
+      Serial.printf("[LOC] Anchor A%lu left out: its range disagrees by %.1f m (blocked or reflected path)\n",
+                    (unsigned long)ev.count, ev.value1);
+      break;
+    case TEV_LOC_CAL_DONE:
+      if (ev.count == 0) {
+        Serial.println("[LOC] Calibration offsets cleared");
+      } else {
+        Serial.printf("[LOC] Anchor A%lu calibrated: measured %.2f m, offset %+.2f m (from %.0f ranges), saved\n",
+                      (unsigned long)ev.count, ev.value2, ev.value1, ev.value3);
+      }
+      break;
+    case TEV_LOC_CAL_FAILED:
+      if (ev.value1 > 0.5f) {
+        Serial.printf("[LOC] Calibration of A%lu failed: only %.0f of %u ranges - keep line of sight, try again\n",
+                      (unsigned long)ev.count, ev.value1, (unsigned)LOC_CAL_SAMPLES);
+      } else {
+        Serial.printf("[LOC] Calibration failed: anchor A%lu not found\n", (unsigned long)ev.count);
+      }
+      break;
   }
 }
 
@@ -5180,6 +6184,48 @@ static void printReport(uint32_t now) {
   Serial.printf("SAFETY : structural shift %s | secondary collapse %s | ambient vibration %s\n",
                 boolText(imuOk && m.shiftFlag), boolText(imuOk && m.collapseFlag), boolText(imuOk && m.vibration));
 
+  // Location
+  LocSnapshot ls;
+  readLocSnapshot(ls);
+  uint8_t fresh = 0;
+  for (uint8_t i = 0; i < ls.anchorCount; i++) fresh += ls.anchors[i].fresh ? 1 : 0;
+  switch (ls.state) {
+    case LOC_OFF:
+      Serial.println("LOCATION: off (LOC_ENABLED = false)");
+      break;
+    case LOC_WIFI_FAIL:
+      Serial.println("LOCATION: Wi-Fi did not start - localization off");
+      break;
+    case LOC_NO_ANCHORS:
+      Serial.printf("LOCATION: no anchors found on channel %u yet (looking every %.0f s)\n", (unsigned)LOC_CHANNEL,
+                    LOC_RESCAN_MS / 1000.0f);
+      break;
+    case LOC_SEARCHING:
+      if (ls.moving) Serial.println("LOCATION: tag being moved - new position once it is placed");
+      else Serial.printf("LOCATION: %u anchors found, %u answering - 3 are needed for a position\n",
+                         (unsigned)ls.anchorCount, (unsigned)fresh);
+      break;
+    default:
+      Serial.printf("LOCATION: x %.2f m, y %.2f m (+/- %.1f m, %u anchors%s)", ls.x, ls.y, ls.err, (unsigned)ls.used,
+                    ls.poorGeometry ? ", poor anchor geometry" : "");
+      if (radarOk && r.presence) Serial.printf(" | person within %.2f m of the tag", r.trackDistM);
+      Serial.println();
+      break;
+  }
+  if (g_locDetail) {
+    for (uint8_t i = 0; i < ls.anchorCount; i++) {
+      const AnchorView &a = ls.anchors[i];
+      Serial.printf("  A%u at (%.2f, %.2f) h %.2f m : ", (unsigned)a.id, a.x, a.y, a.z);
+      if (a.fresh) Serial.printf("%.2f m", a.rangeM);
+      else Serial.printf("no range (%s)", ftmStatusText(a.lastStatus));
+      Serial.printf(" | %d dBm | ok %lu, failed %lu | offset %+.2f m%s\n", (int)a.rssi, (unsigned long)a.ok,
+                    (unsigned long)a.failed, g_locOffsets[a.id], a.outlier ? " | LEFT OUT (blocked path)" :
+                    (a.used ? " | used" : ""));
+    }
+    Serial.printf("  radio packets sent %lu, failed %lu | scans %lu\n", (unsigned long)ls.radioSent,
+                  (unsigned long)ls.radioFailed, (unsigned long)ls.scans);
+  }
+
   if (g_gateView && radarOk && r.engineering) {
     Serial.print("GATES  : gate  ");
     for (uint8_t g = 0; g <= RADAR_MAX_GATE && g < RADAR_GATES; g++) Serial.printf("%6u", (unsigned)g);
@@ -5200,7 +6246,8 @@ static void printReport(uint32_t now) {
                 "\"breathing\":%s,\"breath_bpm\":%.1f,\"radar_move_energy\":%u,\"radar_still_energy\":%u,"
                 "\"co2_ok\":%s,\"co2_ppm\":%u,\"co2_filtered_ppm\":%.1f,\"co2_rate_ppm_min\":%.2f,\"co2_rise\":%s,"
                 "\"temp_c\":%.1f,\"rh_pct\":%.1f,\"co2_band\":\"%s\",\"imu_ok\":%s,\"imu_movement\":%s,"
-                "\"vibration\":%s,\"structural_shift\":%s,\"collapse\":%s}\n",
+                "\"vibration\":%s,\"structural_shift\":%s,\"collapse\":%s,\"loc\":\"%s\",\"x_m\":%.2f,"
+                "\"y_m\":%.2f,\"loc_err_m\":%.2f,\"loc_anchors\":%u}\n",
                 TAG_NODE_ID, (unsigned long)g_reportNo, (unsigned long)up, tagStateText(fs.state), (unsigned)fs.lpi,
                 jsonBool(fs.alert), (unsigned)fs.presencePts, (unsigned)fs.breathingPts, (unsigned)fs.co2Pts,
                 (unsigned)fs.imuPts, jsonBool(radarOk), jsonBool(r.presence),
@@ -5209,7 +6256,8 @@ static void printReport(uint32_t now) {
                 (unsigned)r.movingEnergy, (unsigned)r.stillEnergy, jsonBool(co2Ok), (unsigned)c.ppm, c.filtered,
                 c.rate, jsonBool(co2Ok && c.accumulation), c.tempC, c.rh, co2BandText(c.band), jsonBool(imuOk),
                 jsonBool(imuOk && m.movementFlag), jsonBool(imuOk && m.vibration), jsonBool(imuOk && m.shiftFlag),
-                jsonBool(imuOk && m.collapseFlag));
+                jsonBool(imuOk && m.collapseFlag), locStateText(ls.state), ls.fix ? ls.x : 0.0f, ls.fix ? ls.y : 0.0f,
+                ls.fix ? ls.err : 0.0f, (unsigned)(ls.fix ? ls.used : 0));
 }
 
 // ================= VALIDATION TESTS =================
@@ -5278,6 +6326,34 @@ static const char *resultText(uint8_t r) {
   return r == 1 ? "PASS" : (r == 2 ? "FAIL" : (r == 3 ? "INVALID" : "NOT RUN"));
 }
 
+// T13: share of updates with a fix, the mean position, the radius around it
+// that holds 95 % of the fixes, and the error when the true spot was given.
+static void locTestStats(LocStats &s) {
+  s.fixPct = g_test.locUpdates ? 100.0f * (float)g_test.locFixes / (float)g_test.locUpdates : 0.0f;
+  s.meanX = s.meanY = s.spread95 = s.error = 0.0f;
+  const uint16_t n = g_test.locSamples;
+  if (n == 0) return;
+  for (uint16_t i = 0; i < n; i++) {
+    s.meanX += g_test.locX[i];
+    s.meanY += g_test.locY[i];
+  }
+  s.meanX /= n;
+  s.meanY /= n;
+  static float d[LOC_TEST_SAMPLES];
+  for (uint16_t i = 0; i < n; i++) d[i] = hypotf(g_test.locX[i] - s.meanX, g_test.locY[i] - s.meanY);
+  for (uint16_t i = 1; i < n; i++) {
+    const float key = d[i];
+    int j = (int)i - 1;
+    while (j >= 0 && d[j] > key) {
+      d[j + 1] = d[j];
+      j--;
+    }
+    d[j + 1] = key;
+  }
+  s.spread95 = d[(uint16_t)lroundf(0.95f * (float)(n - 1))];
+  if (g_test.truthGiven) s.error = hypotf(s.meanX - g_test.truthX, s.meanY - g_test.truthY);
+}
+
 // 1 = pass, 2 = fail, 3 = invalid: the sensors (or the action) did not allow a
 // judgement, *why says what to fix.
 static uint8_t evaluateScenario(uint8_t scenario, const TestCounters &d, uint32_t patterns, bool imuOk, bool radarOk,
@@ -5337,6 +6413,16 @@ static uint8_t evaluateScenario(uint8_t scenario, const TestCounters &d, uint32_
     case SC_RADAR_FAULT:
       pass = d.radarFaults >= 1 && d.radarRecoveries >= 1 && (co2Running || !g_test.co2RunningAtGo);
       break;
+    case SC_LOCATION: {
+      LocStats s;
+      locTestStats(s);
+      if (g_test.locUpdates < 5) {
+        *why = "fewer than 5 position updates - check that 3 or more anchors answer (type 'l')";
+        return 3;
+      }
+      pass = s.fixPct >= 80.0f && s.spread95 <= 1.0f && (!g_test.truthGiven || s.error <= 1.5f);
+      break;
+    }
     default:
       break;
   }
@@ -5351,9 +6437,13 @@ static void printHelp() {
     Serial.printf(" %2u : %s (%lu s)\n", (unsigned)(i + 1), SCENARIOS[i].title,
                   (unsigned long)(SCENARIOS[i].durationMs / 1000UL));
   }
+  Serial.println(" 13 x y : test 13 at a tape-measured spot (x, y in m): also checks the position error");
   Serial.println("  s : Validation summary");
   Serial.println("  a : Arm now (skip the rescuer hold-off - bench tests only)");
   Serial.println("  g : Show / hide the radar gate energies in each report");
+  Serial.println("  l : Show / hide each anchor's range in each report");
+  Serial.println("  k <n> <m> : Calibrate anchor n: tag still, in line of sight, <m> metres from it (tape-measured)");
+  Serial.println("  k clear : Clear the anchor calibrations");
   Serial.println("  c : Recalibrate the IMU (keep the tag still)");
   Serial.println("  r : Re-configure the radar");
   Serial.println("  x : Abort the running test");
@@ -5364,7 +6454,7 @@ static void printHelp() {
 static void printSummary() {
   uint8_t passed = 0, invalid = 0;
   printDivider('=');
-  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core v1.0)\n", TAG_NODE_ID);
+  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core + Wi-Fi FTM v1.1)\n", TAG_NODE_ID);
   printDivider('-');
   for (uint8_t i = 0; i < SCENARIO_COUNT; i++) {
     if (g_results[i] == 1) passed++;
@@ -5378,7 +6468,7 @@ static void printSummary() {
   printDivider('=');
 }
 
-static void startTest(uint8_t index) {
+static void startTest(uint8_t index, bool truthGiven, float truthX, float truthY) {
   if (g_test.phase != TEST_IDLE) {
     Serial.println("[TEST] A test is already running. Type 'x' to abort it.");
     return;
@@ -5406,6 +6496,23 @@ static void startTest(uint8_t index) {
     Serial.printf("[TEST] CO2 sensor not ready (%s) - test %u needs it.\n",
                   cs.running ? "warming up" : (cs.fault ? "sensor fault" : "starting"), (unsigned)(index + 1));
     return;
+  }
+  if (sc.needs & NEED_LOC) {
+    LocSnapshot ls;
+    readLocSnapshot(ls);
+    uint8_t fresh = 0;
+    for (uint8_t i = 0; i < ls.anchorCount; i++) fresh += ls.anchors[i].fresh ? 1 : 0;
+    if (ls.state == LOC_OFF || ls.state == LOC_WIFI_FAIL) {
+      Serial.printf("[TEST] Localization is %s - test %u needs it.\n",
+                    ls.state == LOC_OFF ? "off (LOC_ENABLED = false)" : "not running (Wi-Fi did not start)",
+                    (unsigned)(index + 1));
+      return;
+    }
+    if (fresh < 3) {
+      Serial.printf("[TEST] %u anchors answering - test %u needs 3 or more (type 'l' to see each anchor).\n",
+                    (unsigned)fresh, (unsigned)(index + 1));
+      return;
+    }
   }
   if (sc.needsArmed && fs.state != TAG_ARMED) {
     if (fs.state == TAG_HOLD_OFF || fs.state == TAG_SETTLING) {
@@ -5443,7 +6550,7 @@ static void startTest(uint8_t index) {
                    "'CO2 rise' shows stable.");
     return;
   }
-  if (fs.alert && index != SC_FULL_VICTIM && index != SC_STILL_PERSON && index != SC_CO2_VOID) {
+  if (fs.alert && index != SC_FULL_VICTIM && index != SC_STILL_PERSON && index != SC_CO2_VOID && index != SC_LOCATION) {
     Serial.println("[TEST] A victim alert is still active - wait until it clears.");
     return;
   }
@@ -5456,7 +6563,11 @@ static void startTest(uint8_t index) {
   Serial.printf(" Expected : %s\n", sc.expected);
   Serial.printf(" Duration : %lu s (after a %lu s countdown)\n", (unsigned long)(sc.durationMs / 1000UL),
                 (unsigned long)TEST_COUNTDOWN_S);
+  if (truthGiven) Serial.printf(" True spot: x %.2f m, y %.2f m (tape-measured) - the error is checked too\n", truthX, truthY);
   printDivider('=');
+  g_test.truthGiven = truthGiven;
+  g_test.truthX = truthX;
+  g_test.truthY = truthY;
   g_test.phase = TEST_COUNTDOWN;
   g_test.scenario = index;
   g_test.windowClosed = false;
@@ -5515,13 +6626,24 @@ static void finishTest() {
   Serial.printf(" Sensor faults       : radar %lu (recovered %lu) | CO2 %lu (recovered %lu) | IMU %lu (recovered %lu)\n",
                 (unsigned long)d.radarFaults, (unsigned long)d.radarRecoveries, (unsigned long)d.co2Faults,
                 (unsigned long)d.co2Recoveries, (unsigned long)d.imuFaults, (unsigned long)d.imuRecoveries);
+  LocStats loc;
+  locTestStats(loc);
+  if (index == SC_LOCATION) {
+    Serial.printf(" Position            : %lu updates, fix in %.0f %% (up to %u anchors) | mean x %.2f m, y %.2f m | "
+                  "95 %% within %.2f m\n", (unsigned long)g_test.locUpdates, loc.fixPct, (unsigned)g_test.locMaxUsed,
+                  loc.meanX, loc.meanY, loc.spread95);
+    if (g_test.truthGiven) {
+      Serial.printf(" Position error      : %.2f m from the measured spot (%.2f, %.2f)\n", loc.error, g_test.truthX,
+                    g_test.truthY);
+    }
+  }
   printDivider('=');
   Serial.printf("{\"test\":%u,\"scenario\":\"%s\",\"result\":\"%s\",\"max_lpi\":%u,\"alerts\":%lu,\"alert_seen\":%s,"
                 "\"radar_presences\":%lu,\"presence_seen\":%s,\"radar_rejections\":%lu,\"passer_by\":%lu,"
                 "\"breathing_bpm\":%.1f,\"co2_rises\":%lu,\"co2_points\":%s,\"co2_rejections\":%lu,\"co2_puffs\":%lu,"
                 "\"co2_jumps\":%lu,\"co2_max_rate\":%.1f,\"knocks\":%lu,\"tap_patterns\":%lu,\"body_movements\":%lu,"
                 "\"vibration_events\":%lu,\"shifts\":%lu,\"collapses\":%lu,\"placements\":%lu,\"armed\":%lu,"
-                "\"radar_faults\":%lu,\"radar_recoveries\":%lu,\"co2_faults\":%lu,\"imu_faults\":%lu}\n",
+                "\"radar_faults\":%lu,\"radar_recoveries\":%lu,\"co2_faults\":%lu,\"imu_faults\":%lu",
                 (unsigned)(index + 1), SCENARIOS[index].key, resultText(result), (unsigned)g_test.maxLpi,
                 (unsigned long)d.alerts, jsonBool(g_test.alertSeen), (unsigned long)d.presences,
                 jsonBool(g_test.presenceSeen), (unsigned long)d.radarRejections, (unsigned long)g_test.passerBy,
@@ -5531,6 +6653,12 @@ static void finishTest() {
                 (unsigned long)d.collapses, (unsigned long)d.placements, (unsigned long)g_test.armed,
                 (unsigned long)d.radarFaults, (unsigned long)d.radarRecoveries, (unsigned long)d.co2Faults,
                 (unsigned long)d.imuFaults);
+  if (index == SC_LOCATION) {
+    Serial.printf(",\"loc_updates\":%lu,\"loc_fix_pct\":%.0f,\"loc_x\":%.2f,\"loc_y\":%.2f,\"loc_spread95\":%.2f",
+                  (unsigned long)g_test.locUpdates, loc.fixPct, loc.meanX, loc.meanY, loc.spread95);
+    if (g_test.truthGiven) Serial.printf(",\"loc_error\":%.2f", loc.error);
+  }
+  Serial.println("}");
   g_test.phase = TEST_IDLE;
 }
 
@@ -5565,6 +6693,26 @@ static void sampleTestState(bool atGo) {
   }
   if ((needs & NEED_RADAR) && !rs.health.responding && g_test.scenario != SC_RADAR_FAULT) g_test.sensorLost = true;
   if ((needs & NEED_CO2) && !(cs.running && cs.status.ready)) g_test.sensorLost = true;
+  // T13: every new position update in the window, and the fixes among them
+  if (g_test.scenario == SC_LOCATION) {
+    LocSnapshot ls;
+    readLocSnapshot(ls);
+    if (atGo) {
+      g_test.lastSolveSeq = ls.solveSeq;
+    } else if (ls.solveSeq != g_test.lastSolveSeq && !g_test.windowClosed) {
+      g_test.lastSolveSeq = ls.solveSeq;
+      g_test.locUpdates++;
+      if (ls.fix && ls.used >= 3) {
+        g_test.locFixes++;
+        if (ls.used > g_test.locMaxUsed) g_test.locMaxUsed = ls.used;
+        if (g_test.locSamples < LOC_TEST_SAMPLES) {
+          g_test.locX[g_test.locSamples] = ls.x;
+          g_test.locY[g_test.locSamples] = ls.y;
+          g_test.locSamples++;
+        }
+      }
+    }
+  }
 }
 
 static void updateTest() {
@@ -5579,6 +6727,9 @@ static void updateTest() {
       g_test.bestBpm = g_test.presenceDist = 0.0f;
       g_test.alertSeen = g_test.co2PtsSeen = g_test.accumulationSeen = false;
       g_test.presenceSeen = g_test.breathingSeen = g_test.sensorLost = false;
+      g_test.locUpdates = g_test.locFixes = 0;
+      g_test.locMaxUsed = 0;
+      g_test.locSamples = 0;
       g_test.phase = TEST_RUNNING;
       g_test.phaseStartMs = now;
       sampleTestState(true);
@@ -5642,8 +6793,10 @@ static void runCommand(const char *cmd) {
   while (*cmd == ' ') cmd++;
   if (*cmd == '\0') return;
   if (cmd[0] >= '0' && cmd[0] <= '9') {
-    const int n = atoi(cmd);
-    if (n >= 1 && n <= SCENARIO_COUNT) startTest((uint8_t)(n - 1));
+    int n = 0;
+    float tx = 0.0f, ty = 0.0f;
+    const int got = sscanf(cmd, "%d %f %f", &n, &tx, &ty);
+    if (n >= 1 && n <= SCENARIO_COUNT) startTest((uint8_t)(n - 1), got == 3 && n - 1 == SC_LOCATION, tx, ty);
     else Serial.printf("[CMD] Test number must be 1-%u\n", (unsigned)SCENARIO_COUNT);
     return;
   }
@@ -5662,6 +6815,31 @@ static void runCommand(const char *cmd) {
       g_gateView = !g_gateView;
       Serial.printf("[CMD] Radar gate view %s\n", g_gateView ? "ON" : "OFF");
       break;
+    case 'l': case 'L':
+      g_locDetail = !g_locDetail;
+      Serial.printf("[CMD] Per-anchor ranges %s\n", g_locDetail ? "ON" : "OFF");
+      break;
+    case 'k': case 'K': {
+      const char *arg = cmd + 1;
+      while (*arg == ' ') arg++;
+      int id = 0;
+      float metres = 0.0f;
+      if (!LOC_ENABLED) {
+        Serial.println("[CMD] Localization is off (LOC_ENABLED = false)");
+      } else if (strcmp(arg, "clear") == 0) {
+        g_calClear = true;
+        Serial.println("[CMD] Clearing the anchor calibrations");
+      } else if (sscanf(arg, "%d %f", &id, &metres) == 2 && id >= 1 && id <= LOC_MAX_ANCHOR_ID && metres >= 0.5f &&
+                 metres <= 50.0f) {
+        g_calMetres = metres;
+        g_calAnchor = (uint8_t)id;
+        Serial.printf("[CMD] Calibrating A%d at %.2f m: keep the tag still and in line of sight (up to %u s)\n", id,
+                      metres, (unsigned)(LOC_CAL_SAMPLES * 2 * FTM_TIMEOUT_MS / 1000UL));
+      } else {
+        Serial.println("[CMD] Usage: k <anchor 1-9> <straight-line distance in m>, e.g. 'k 2 3.00' - or 'k clear'");
+      }
+      break;
+    }
     case 'r': case 'R':
       g_radarReconfigure = true;
       Serial.println("[CMD] Radar re-configuration requested");
@@ -5727,13 +6905,20 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);
 
   printDivider('=');
-  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.0\n", TAG_NODE_ID);
+  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.1\n", TAG_NODE_ID);
   Serial.println("  LD2410C radar + SCD40 CO2 + MPU6050 IMU -> Life Probability Index");
+  Serial.println("  Wi-Fi FTM to the ESP32-C3 anchors -> position on the floor");
   printDivider('=');
   Serial.printf("[INIT] I2C (MPU6050 + SCD40) on SDA GPIO %d / SCL GPIO %d at %lu kHz\n", I2C_SDA_PIN, I2C_SCL_PIN,
                 (unsigned long)(I2C_CLOCK_HZ / 1000UL));
   Serial.printf("[INIT] Radar UART on RX GPIO %d / TX GPIO %d at %lu baud, range %.1f m\n", RADAR_RX_PIN,
                 RADAR_TX_PIN, (unsigned long)RADAR_BAUD, RADAR_RANGE_CM / 100.0f);
+  if (LOC_ENABLED) {
+    Serial.printf("[INIT] Localization: Wi-Fi FTM on channel %u to anchors named %s<n>_x_y_h; radio packet every %.0f s\n",
+                  (unsigned)LOC_CHANNEL, LOC_SSID_PREFIX, RADIO_PERIOD_MS / 1000.0f);
+  } else {
+    Serial.println("[INIT] Localization off (LOC_ENABLED = false)");
+  }
   Serial.println("[INIT] Keep the tag still for ~3 s while the IMU calibrates. Type 'h' for the test menu.");
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_CLOCK_HZ);
@@ -5749,9 +6934,17 @@ void setup() {
   publishCo2Snapshot(millis());
   publishRadarSnapshot(millis());
   publishFusionSnapshot(millis());
+  LocSnapshot ls0;
+  memset(&ls0, 0, sizeof(ls0));
+  ls0.state = LOC_ENABLED ? LOC_NO_ANCHORS : LOC_OFF;
+  publishLocSnapshot(ls0);
   xTaskCreatePinnedToCore(i2cTask, "i2c_task", 8192, nullptr, 5, nullptr, 1);
   xTaskCreatePinnedToCore(radarTask, "radar_task", 8192, nullptr, 4, nullptr, 0);
   xTaskCreatePinnedToCore(fusionTask, "fusion_task", 6144, nullptr, 3, nullptr, 1);
+  if (LOC_ENABLED) {
+    g_ftmDone = xSemaphoreCreateBinary();
+    xTaskCreatePinnedToCore(locTask, "loc_task", 6144, nullptr, 2, nullptr, 0);
+  }
   g_lastReportMs = millis();
 }
 

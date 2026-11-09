@@ -2,6 +2,7 @@ engine.inc
 test_engine
 tag_engine.inc
 test_tag
+test_loc
 demo_scenarios
 demo_data.json
 demo_page_body.html

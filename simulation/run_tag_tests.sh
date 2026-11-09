@@ -1,6 +1,7 @@
 #!/bin/sh
 # Extracts the detection engines from the tag firmware, checks that its IMU
-# blocks are identical to the validated MPU6050 module, and runs the tag tests.
+# blocks are identical to the validated MPU6050 module and its radio packet to
+# the anchor sketch's, and runs the tag and localization tests.
 set -e
 cd "$(dirname "$0")"
 TAG=../VictimTag_ESP32S3/VictimTag_ESP32S3.ino
@@ -19,5 +20,17 @@ rm -f tag_imu_cfg.tmp mpu_imu_cfg.tmp tag_imu_eng.tmp mpu_imu_eng.tmp
   sed -n '/^\/\/ =* USER CONFIGURATION =*$/,/^\/\/ =* END OF USER CONFIGURATION =*$/p' "$TAG"
   sed -n '/^\/\/ =* DETECTION ENGINE (hardware independent) =*$/,/^\/\/ =* END OF DETECTION ENGINE =*$/p' "$TAG"
 } > tag_engine.inc
+# The radio packet must be the same in the tag and in the anchor sketch.
+ANC=../FTM_Anchor_ESP32C3/FTM_Anchor_ESP32C3.ino
+sed -n '/^\/\/ ---- RADIO PACKET/,/^\/\/ ---- END RADIO PACKET ----$/p' "$TAG" | sed '1d' > tag_pkt.tmp
+sed -n '/^\/\/ ---- RADIO PACKET/,/^\/\/ ---- END RADIO PACKET ----$/p' "$ANC" | sed '1d' > anc_pkt.tmp
+if [ -s tag_pkt.tmp ] && cmp -s tag_pkt.tmp anc_pkt.tmp; then
+  echo "Radio packet block identical in the tag and FTM_Anchor_ESP32C3"
+else
+  echo "ERROR: the radio packet differs between the tag and FTM_Anchor_ESP32C3"; rm -f tag_pkt.tmp anc_pkt.tmp; exit 1
+fi
+rm -f tag_pkt.tmp anc_pkt.tmp
 g++ -std=c++11 -O2 -Wall -Wextra -o test_tag test_tag.cpp
+g++ -std=c++11 -O2 -Wall -Wextra -o test_loc test_loc.cpp
 ./test_tag
+./test_loc
