@@ -1,0 +1,99 @@
+# FTM Anchor — ESP32-C3 (v1.0)
+
+**Project:** Multi-Modal Sensor Fusion and UWB Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
+**Module:** the fixed anchors of the localization system. The VictimTag (`VictimTag_ESP32S3`) measures its distance to each anchor with Wi-Fi FTM and works out where it is. Any anchor on USB also passes the tag's reports to the laptop map.
+**Firmware:** `FTM_Anchor_ESP32C3.ino`, the same file on every anchor, no external libraries
+
+---
+
+## 1. What an anchor does
+
+- **FTM responder.** It runs a Wi-Fi access point with the 802.11mc Fine Timing Measurement responder switched on. The tag times Wi-Fi frames to and from it without joining the network.
+- **Says where it is.** It puts its number and position in its Wi-Fi name: `VTA<n>_<x>_<y>_<height>` in centimetres, e.g. `VTA2_600_0_120` = anchor 2 at x 6.00 m, y 0.00 m, 1.20 m high. The tag reads the positions from the names, so nothing has to be typed into the tag.
+- **Base station.** It receives the tag's ESP-NOW packet (every 2 s) and prints it as one readable line and one JSON line. With the anchor plugged into a laptop, `BaseStation/VictimMap.html` turns these lines into the live map.
+
+## 2. Hardware
+
+- ESP32-C3 SuperMini (any ESP32-C3, -S2 or -S3 board works; the original ESP32 has no FTM and the sketch stops with an error)
+- USB-C cable for power and set-up. A phone power bank is enough in the field
+- No wiring. The blue LED on GPIO 8 shows the status
+
+## 3. Arduino IDE setup
+
+| Setting | Value |
+|---|---|
+| Board | **ESP32C3 Dev Module** (ESP32 core 2.0.x or 3.x) |
+| USB CDC On Boot | **Enabled** (the SuperMini's USB socket is the chip's own USB) |
+| Flash Size | 4MB |
+| Serial Monitor | **115200 baud**, "Newline" |
+
+If the upload does not start: hold **BOOT**, tap **RESET**, release **BOOT**, upload again, then press **RESET**.
+
+## 4. Set up each anchor (once, kept in flash)
+
+Open the Serial Monitor and type:
+
+| Command | Meaning |
+|---|---|
+| `id 1` | anchor number 1–9, **different on every anchor** |
+| `pos 0 0 1.2` | x, y and antenna height in metres, measured with a tape from one corner of the area |
+| `ch 1` | Wi-Fi channel (default 1). It must be the same as `LOC_CHANNEL` in the tag |
+| `show` | print the settings |
+
+The anchor saves each setting and restarts under its new Wi-Fi name. A board that has no number yet advertises `VTA0_...`, which the tag ignores.
+
+Example for a 6 × 5 m area:
+
+| Anchor | Command | Place |
+|---|---|---|
+| 1 | `id 1`, `pos 0 0 1.2` | corner at the origin |
+| 2 | `id 2`, `pos 6 0 1.2` | along x |
+| 3 | `id 3`, `pos 6 5 1.2` | opposite corner |
+| 4 | `id 4`, `pos 0 5 1.2` | along y |
+
+**Placement:** around the area, ideally at the corners; antenna 1–1.5 m above the floor; line of sight to where the tag will be; not all on one wall. Then calibrate each anchor from the tag with `k` (VictimTag README, section 10).
+
+## 5. LED (GPIO 8)
+
+| LED | Meaning |
+|---|---|
+| fast blink | no anchor number yet: type `id` and `pos` |
+| short blink every 2 s | running |
+| a flash | a tag packet arrived |
+| rapid flicker | a tag reports a **VICTIM ALERT** |
+
+## 6. What it prints
+
+```
+[TAG] TAG-01 #812 | ARMED | LPI 85 | *** VICTIM ALERT *** | x 3.81 m, y 2.12 m (+/- 0.4 m, 4 anchors) | link -54 dBm
+{"type":"tag","via":1,"rssi":-54,"node":"TAG-01","seq":812,"state":"ARMED","lpi":85,"alert":true,...,"x":3.81,"y":2.12,"err":0.40,"used":4,"anchors":[{"id":1,"x":0.00,"y":0.00,"z":1.20,"r":4.29,...}]}
+{"type":"anchor","id":1,"x":0.00,"y":0.00,"z":1.20,"channel":1,"ssid":"VTA1_0_0_120",...}
+{"type":"tag_lost","via":1,"node":"TAG-01","age_s":10}
+```
+
+| Line | When |
+|---|---|
+| `{"type":"tag",...}` | every tag packet: state, LPI and its components, alert, sensor flags, position and ±, and each anchor's floor range, signal and whether it was used or left out |
+| `{"type":"anchor",...}` | every 5 s: this anchor's settings and how many tags it hears |
+| `{"type":"tag_lost",...}` | a tag not heard for 10 s |
+
+## 7. Live map
+
+1. Plug any anchor into the laptop.
+2. Close the Arduino Serial Monitor; only one program can use the port.
+3. Open `BaseStation/VictimMap.html` in **Chrome or Edge**. It works offline.
+4. Press **Connect anchor** and pick the anchor's port.
+
+The page opens with demo data, so it can be shown without hardware. Connecting replaces the demo with the real tags. The anchor may restart when the page connects; that is normal.
+
+## 8. Troubleshooting
+
+| Symptom | Action |
+|---|---|
+| The tag says `no anchors found` | Anchor powered and set up (`show`)? Same channel as the tag's `LOC_CHANNEL`? |
+| The tag finds the anchor but it shows "no answer" | Too far or blocked. SuperMini antennas are weak: keep anchors within about 10–15 m in line of sight |
+| `[FAULT] Wi-Fi access point did not start` | Wrong board selected (choose ESP32C3 Dev Module), then restart |
+| No `[TAG]` lines | The tag must be running v1.1 with `LOC_ENABLED = true`, on the same channel |
+| The map cannot open the port | Close the Serial Monitor; use Chrome or Edge on a computer |
+
+The transmit power is set to 8.5 dBm (`ANCHOR_TX_POWER`). Many SuperMini boards have a poorly tuned antenna and lose Wi-Fi at full power. If yours is stable at a higher setting, raise it for more range.

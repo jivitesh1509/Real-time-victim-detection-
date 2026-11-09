@@ -1,7 +1,7 @@
-# Victim-Detection Tag — Three-Sensor Fusion Node (v1.0)
+# Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.1)
 
 **Project:** Multi-Modal Sensor Fusion and UWB Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
-**Module:** the tag node of Phase 3: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3-WROOM-1-N16R8, fused into the Life Probability Index (LPI)
+**Module:** the tag node of Phase 3: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3-WROOM-1-N16R8, fused into the Life Probability Index (LPI), and located on the floor plan by Wi-Fi FTM ranging to ESP32-C3 anchors (section 10)
 **Firmware:** `VictimTag_ESP32S3.ino`, a single file with no external libraries
 
 ---
@@ -25,6 +25,8 @@ The tag is pushed into a void in the rubble. It watches for signs of life, rejec
 The IMU also gives two **rescuer safety alerts** that are not signs of life: **structural shift** (debris settling, ≥ 5°) and **secondary collapse** (free fall + impact).
 
 The weights follow the Phase 2 plan (radar 40, CO₂ 25, IMU 20, alert 75). The plan's "+15 heart rate" slot is filled by the radar **breathing rhythm**, because the LD2410C gives no heart rate.
+
+**Where is the tag?** The tag measures its distance to 3 or more ESP32-C3 anchors placed around the search area (Wi-Fi FTM, 802.11mc round-trip time) and works out its x, y position on the floor. Every 2 s it broadcasts the position with the LPI, the alert and the sensor flags. Any anchor plugged into a laptop shows them on the live map `BaseStation/VictimMap.html`. Section 10 covers set-up, calibration and accuracy.
 
 ---
 
@@ -62,8 +64,9 @@ All three sensors share the ESP32-S3's ground. The SCD40 (0x62) and the MPU6050 
 | USB CDC On Boot | **Enabled** if the cable is in the board's native **USB** socket; **Disabled** for the **COM/UART** socket |
 | Core Debug Level | None |
 | Serial Monitor | **115200 baud**, "Newline" (the menu also works with "No line ending") |
+| Partition Scheme | the default is fine (the sketch uses about 0.8–1.0 MB of the 1.25 MB app partition) |
 
-No libraries are needed. Open the folder `VictimTag_ESP32S3`: the folder name and the `.ino` name must match.
+No libraries are needed (Wi-Fi, ESP-NOW and Preferences come with the ESP32 core). Open the folder `VictimTag_ESP32S3`: the folder name and the `.ino` name must match.
 
 ---
 
@@ -100,6 +103,7 @@ A victim's small body movement does not count as handling. Picking the tag up ag
 | `[FUSION]` | tag state changes; evidence the Fusion Core refused to count |
 | `[ALERT]` | **VICTIM ALERT** raised or cleared |
 | `[INIT]`, `[FAULT]`, `[RECOVERY]` | sensor start-up, loss and automatic recovery |
+| `[LOC]` | localization: anchors found, position found or lost, an anchor left out (blocked path), calibration |
 | `[TEST]`, `[CMD]` | validation menu |
 
 ### Rejection messages you may see
@@ -129,6 +133,7 @@ RADAR  : stationary | moving 0 cm E0 | still 162 cm E58 | 10.0 frames/s | engine
 CO2    : 655 ppm (filtered 641) | 29.4 C 71 % RH | NORMAL
 IMU    : STATIC | tilt change 0.1 deg | DWT 0.004 g (thr 0.016) | 500 Hz
 SAFETY : structural shift FALSE | secondary collapse FALSE | ambient vibration FALSE
+LOCATION: x 3.81 m, y 2.12 m (+/- 0.4 m, 4 anchors) | person within 1.62 m of the tag
 {"node":"TAG-01","report":57,...}
 ```
 
@@ -139,8 +144,9 @@ The JSON line carries everything for the dashboard and the LoRa uplink (Phase 3)
 - radar: `radar_presence`, `radar_dist_m`, `breathing`, `breath_bpm` and energies
 - CO₂: `co2_ppm`, `co2_rate_ppm_min`, `co2_rise`, `temp_c`, `rh_pct`, `co2_band`
 - IMU and safety: `imu_movement`, `vibration`, `structural_shift`, `collapse`
+- position: `loc` (`fix`, `poor_geometry`, `searching`, `no_anchors`, `off`, `wifi_fail`), `x_m`, `y_m`, `loc_err_m`, `loc_anchors`
 
-Type **`g`** to add the radar's per-gate energies (energy / radar threshold) to each report, for tuning on site.
+Type **`g`** to add the radar's per-gate energies (energy / radar threshold) to each report, for tuning on site. Type **`l`** to add each anchor's range, signal and calibration offset.
 
 **CO₂ environment bands** (survivability and rescuer safety):
 
@@ -206,10 +212,13 @@ Type the test number and press Enter. Each test prints its instructions and a 3-
 | 10 | Full victim (300 s) | The volunteer gets into place **before** the tag is placed: still within 1.5 m in a confined space (box / covered table), breathing normally. When the tag is ARMED, start the test; knock 3–5 times every ~20 s | **VICTIM ALERT** |
 | 11 | Safety (30 s) | Tilt the base 10–15° and leave it, or drop the tag 20–30 cm onto a cushion | Shift or collapse alert, no victim alert |
 | 12 | Radar fault (40 s) | Disconnect the radar TX wire (GPIO 18) for ~5 s, then reconnect | Radar fault and recovery; IMU and CO₂ keep running |
+| 13 | Localization (60 s) | Put the tag still at a spot among the anchors. Type `13 x y` with its tape-measured position in metres (or just `13`) | A position from 3+ anchors in ≥ 80 % of updates and 95 % of them within 1.0 m; with `x y`, the mean position within 1.5 m of the true spot |
 
-Other keys: `a` = arm now, `g` = gate view, `c` = recalibrate the IMU, `r` = re-configure the radar, `x` = abort the test, `h` = menu.
+T13 needs 3 or more anchors answering and does not need the tag armed (section 10).
 
-**Suggested demonstration order:** 1, 3, 4, 7, 8, 9, 6, 5, 10, 11, 12, 2, then `s`.
+Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>` = calibrate anchor n, `k clear`, `c` = recalibrate the IMU, `r` = re-configure the radar, `x` = abort the test, `h` = menu.
+
+**Suggested demonstration order:** 1, 3, 4, 7, 8, 9, 6, 5, 10, 11, 12, 2, 13, then `s`.
 
 **Checking the breathing rate in T4 (paced breathing):** the volunteer breathes in time with a metronome app — 15 breaths/min = in for 2 s, out for 2 s — and then at 10 /min. The reported rate should match within ±2 /min. Repeat at 1 m and at 2 m. If no rhythm is found, type `g` and watch the volunteer's gate: the energy should rise and fall with each breath.
 
@@ -231,6 +240,7 @@ Other keys: `a` = arm now, `g` = gate view, `c` = recalibrate the IMU, `r` = re-
 | T10 | Full victim | max LPI ___ / alerts ___ | |
 | T11 | Safety | shifts ___ / collapses ___ | |
 | T12 | Radar fault | faults ___ / recoveries ___ | |
+| T13 | Localization | fix ___ % / 95 % within ___ m / error ___ m at (___, ___) | |
 
 ---
 
@@ -240,17 +250,19 @@ Other keys: `a` = arm now, `g` = gate view, `c` = recalibrate the IMU, `r` = re-
 
 | ESP32 Arduino core | Result | Warnings | Flash | RAM |
 |---|---|---|---|---|
-| 2.0.9 | OK | 0 | 354,521 bytes | 43,768 bytes |
-| 2.0.9, USB CDC On Boot | OK | 0 | 357,837 bytes | 43,880 bytes |
-| 3.3.12 | OK | 0 | 401,172 bytes | 47,440 bytes |
-| 3.3.12, USB CDC On Boot | OK | 0 | 405,584 bytes | 47,632 bytes |
+| 2.0.9 | OK | 0 | 799,773 bytes (61 %) | 73,756 bytes |
+| 2.0.9, USB CDC On Boot | OK | 0 | 802,965 bytes (61 %) | 73,868 bytes |
+| 3.3.12 | OK | 0 | 1,006,813 bytes (76 %) | 76,184 bytes |
+| 3.3.12, USB CDC On Boot | OK | 0 | 1,011,089 bytes (77 %) | 76,376 bytes |
+
+Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB app partition still has room. `FTM_Anchor_ESP32C3` builds with 0 warnings as well (ESP32C3 Dev Module, USB CDC On Boot: 711,504 bytes on 2.0.9, 978,871 bytes on 3.3.12).
 
 **Software-in-the-loop simulation:**
 - `simulation/run_tag_tests.sh` checks that the tag's IMU configuration and engine are **byte-identical** to the validated MPU6050 module.
 - It then tests the new engines with simulated sensor data:
   - LD2410C frames are encoded byte for byte and fed through the parser.
   - The SCD40 is modelled with its datasheet response time (τ63 = 60 s), 5 s readings and noise.
-- Result: **62 passed, 0 failed**. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
+- Result: **62 passed, 0 failed**, plus **31 of 31** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
 
 | Group | Result |
 |---|---|
@@ -277,7 +289,8 @@ Beyond the suite: 600 three-minute runs of a still target with movement bursts g
 6. **A confirmed still person is held for up to 2 min** after the radar return fades (a motionless person can fade into the background). Someone who leaves without being seen walking away keeps the presence (+40) for up to 2 min.
 7. **SCD40 accuracy** is specified only from 400 to 2000 ppm (higher readings are indicative), and up to 95 % RH. Voids are often near saturation.
 8. **Radar settings are written to the radar** (maximum gate 4, no-one duration 1 s), but only when they differ. To restore the factory range for other programs, set `RADAR_MAX_GATE = 8` and `RADAR_UNMANNED_S = 5`, upload once, or use Hi-Link's HLKRadarTool app.
-9. **Simulation is not hardware.** The hardware tests T1–T12 are the acceptance evidence.
+9. **Simulation is not hardware.** The hardware tests T1–T13 are the acceptance evidence.
+10. **Localization** has its own limits (blocked paths, accuracy, 2D only): see section 10.
 
 ---
 
@@ -306,6 +319,11 @@ All parameters are in the **USER CONFIGURATION** block at the top of the sketch.
 | Hold-off too long for demonstrations | `FUSION_HOLDOFF_MS` | 30000 (or type `a`) |
 | A different site altitude | `CO2_SENSOR_ALTITUDE_M` | metres above sea level |
 | Each tag needs its own name | `TAG_NODE_ID` | "TAG-02", ... |
+| Anchors on another Wi-Fi channel | `LOC_CHANNEL` | the anchors' channel (`ch` on each anchor) |
+| Position jumps around | `LOC_SMOOTH_S` / `LOC_RANGE_WINDOW` | 20 / 7 (slower to follow a move) |
+| A good anchor is often left out | `LOC_OUTLIER_M` | 2.0 (a blocked path must be further off to be caught) |
+| The tag sits higher or lower than 0.2 m | `LOC_TAG_HEIGHT_M` | its antenna height above the floor |
+| No localization wanted | `LOC_ENABLED` | false (no Wi-Fi; detection is unchanged) |
 
 After any change, run `simulation/run_tag_tests.sh` (Linux/WSL with g++) to confirm that nothing else broke.
 
@@ -319,9 +337,74 @@ After any change, run `simulation/run_tag_tests.sh` (Linux/WSL with g++) to conf
 | `[INIT] MPU6050 not detected` | As in the IMU module guide |
 | `[FAULT] ... silent / lost` | Loose wire; recovery is automatic. The other sensors keep working |
 | Nothing ever scores | Check the State: scoring starts only when ARMED (wait 60 s or type `a`) |
+| `LOCATION: no anchors found on channel 1` | Anchors powered? Set up (`id`, `pos`)? Same channel as `LOC_CHANNEL`? An anchor with no number advertises `VTA0...` and is ignored |
+| `LOCATION: 4 anchors found, 2 answering` | Type `l`: an anchor showing "no answer" is out of range or blocked. Move it closer or into line of sight |
+| `[LOC] Two anchors are set to number 3` | Give each anchor its own `id` |
+| `[LOC] Anchor A2 left out: its range disagrees by 2.4 m` | A blocked or reflected path; the position uses the other anchors. Frequent on a clear line of sight: calibrate that anchor (`k`) |
+| Position off by a metre or more everywhere | Calibrate every anchor with `k` (raw FTM ranges often carry a fixed offset); check each anchor's `pos` against the tape |
+| `LOCATION: ... poor anchor geometry` | The anchors are on one line or bunched together: spread them around the area |
 
-## 10. Phase 3 hooks
+## 10. Localization (Wi-Fi FTM)
 
-- `tagFusionPacket()` returns a `TagPacket` with everything the **RFM95W LoRa** uplink needs: node id, state, LPI, alert, the radar distance, breathing rate, CO₂, temperature, humidity and the safety flags.
-- The **DWM1000 UWB** position (X, Y) of the tag can be added to the same packet.
-- The radar's target distance gives the victim's range from the tag.
+The tag measures its distance to each ESP32-C3 anchor with **Wi-Fi FTM** (IEEE 802.11mc Fine Timing Measurement: the round-trip time of Wi-Fi frames, without joining a network). From 3 or more anchors at known positions it works out its **x, y position on the floor**. Every 2 s it broadcasts the position with the LPI, the alert and the sensor flags by **ESP-NOW**. Any anchor plugged into a laptop prints them for the live map.
+
+FTM takes the place of the DWM1000 UWB of the original plan. The principle is the same (time-of-flight ranges to fixed anchors), built from ESP32 Wi-Fi alone.
+
+```
+ 4 × ESP32-C3 anchors (FTM_Anchor_ESP32C3)
+    ▲  FTM ranging, no connection          │  ESP-NOW packet every 2 s (position + LPI + alert)
+    │                                      ▼
+ tag (this sketch) ──────────────────► any anchor ── USB ──► laptop: BaseStation/VictimMap.html
+```
+
+### Setting up
+
+1. **Anchors.** Flash `FTM_Anchor_ESP32C3` on each ESP32-C3 (see its README). In its Serial Monitor give each anchor its own number and position, for example `id 1` then `pos 0 0 1.2` (x, y and antenna height in metres).
+2. **Place them around the search area**, ideally at the corners, with the antenna 1–1.5 m above the floor and a clear line of sight to the area. Do not put them all on one wall. Measure x and y with a tape from one corner (x along one wall, y along the other).
+3. **Tag.** Upload this sketch. Within a few seconds the report shows `LOCATION: ...`. Type `l` to see each anchor's range, signal and offset.
+4. **Calibrate each anchor once.** ESP32 FTM ranges often carry a fixed offset of a metre or more. Put the tag still at a tape-measured straight-line distance from the anchor (3 m works well), in line of sight, and type `k <anchor> <metres>`, e.g. `k 1 3.00`. Repeat for each anchor. The offsets are kept in flash; `k clear` removes them.
+5. **Validate.** Put the tag at a measured spot and type `13 <x> <y>`, e.g. `13 2.50 1.80` (test T13).
+6. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first).
+
+### How the position is worked out
+
+| Step | What it does |
+|---|---|
+| Range filter | median of the last 5 ranges to each anchor, so one reflection does not move the position; their spread gives each anchor's uncertainty |
+| Height | FTM measures the straight line to the anchor; the anchor's height above the tag (`LOC_TAG_HEIGHT_M`) is taken out to get the distance along the floor |
+| Solver | linear least-squares start, then Gauss-Newton weighted by each anchor's uncertainty |
+| Blocked path | with 4 or more anchors, each anchor is left out in turn. A blocked or reflected path only makes a range **longer**, so an anchor is dropped only if it measures more than 1.5 m beyond where the others place it, and the rest then agree. If two anchors could equally be the blocked one, the ± is widened to cover both answers |
+| Accuracy (±) | geometry factor (GDOP) × the larger of the residual and the range uncertainty, at least 0.3 m. Anchors on one line or bunched together are flagged as poor geometry |
+| Tracking | 10 s smoothing; a single jump of more than 3 m is ignored and two in a row are followed; the position restarts when the tag is handled (PLACING) |
+
+### Simulation results (`simulation/test_loc.cpp`, 31 of 31)
+
+| Check | Result |
+|---|---|
+| 4 anchors in a 6 × 6 m room, range noise 0.3 m | mean error 0.28 m, 95 % within 0.56 m (1,210 fixes) |
+| 3 anchors | mean 0.33 m, 95 % within 0.70 m |
+| Is the ± honest? | 98 % of fixes within 2 × the reported ± |
+| Clean ranges | 1 of 1,210 fixes dropped an anchor; no false "poor geometry" |
+| One anchor +3 m (blocked path) | left out in 94 % of fixes; mean error 0.39 m. In the other 6 % two anchors could equally be the blocked one: the widened ± covered the true spot in all of them |
+| Full pipeline: slant ranges with noise and 10 % reflections (+1–4 m), filter, solver, tracker | 36 spots: mean 0.09 m, worst 0.27 m |
+| Anchors on one wall / bunched in a corner | flagged as poor geometry |
+| Wi-Fi names, range filter, height correction, tracker, radio packet layout | all pass |
+
+### Limits
+
+1. **Accuracy on hardware** is set by ESP32 FTM itself: typically 0.5–1 m per range in line of sight after calibration. Run T13 to measure yours.
+2. **Rubble blocks and reflects Wi-Fi.** A reflected path is longer than the true one. With 4 anchors one blocked anchor is left out; two blocked anchors, or a blocked path with only 3 anchors, give a wrong position with a larger ±.
+3. **The position is the tag's.** The radar says the person is within its distance of the tag (up to 3 m), in an unknown direction. The map draws that ring.
+4. **2D only.** The tag height is a fixed setting; a tag much higher or lower than that adds error.
+5. **One Wi-Fi channel** for all anchors and the tag (`LOC_CHANNEL`). A busy channel slows the ranging.
+6. Up to 9 anchor numbers, 6 used at once. The map needs Chrome or Edge on a computer (Web Serial).
+
+### Radio packet
+
+`TagRadioPacket` (108 bytes, ESP-NOW broadcast) carries:
+- the node name, sequence number and uptime
+- state, LPI and its components, alert and latched flags
+- the sensor flags, radar distance, breathing rate, CO₂, temperature and humidity
+- the position and ±, and up to 6 anchors with their range, signal and used / left-out flags
+
+The same block is in `FTM_Anchor_ESP32C3`, and `run_tag_tests.sh` checks the two copies are identical. A LoRa link can carry the same packet later.
