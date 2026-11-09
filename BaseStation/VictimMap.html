@@ -1,0 +1,943 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VictimTag Live Map</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="Command-post map for VictimTag: tag positions from Wi-Fi FTM anchors, with each tag's Life Probability Index and alerts, read from an anchor over USB.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: command-post console. Header with the USB link controls, then the floor map (drawn to scale in
+   metres) beside the tag panel (tag list, alert, LPI stack, readings), then the anchors table and the event log. */
+:root {
+  --bg: #f3f5f7;
+  --surface: #fcfcfd;
+  --surface-2: #eaeef2;
+  --ink: #10161d;
+  --ink-2: #4a5562;
+  --muted: #76808c;
+  --hair: #dce1e7;
+  --axis: #b9c1cb;
+  --s1: #2a78d6;            /* radar presence */
+  --s2: #eb6834;            /* radar breathing */
+  --s3: #1baf7a;            /* CO2 rise */
+  --s4: #eda100;            /* IMU movement */
+  --alert: #d03b3b;
+  --alert-ink: #a82323;
+  --on-alert: #ffffff;
+  --alert-wash: rgba(208, 59, 59, 0.10);
+  --warn: #b86200;
+  --warn-wash: rgba(184, 98, 0, 0.10);
+  --good: #0ca30c;
+  --good-ink: #006300;
+  --focus: #2a78d6;
+  --demo-wash: rgba(42, 120, 214, 0.09);
+  --font: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0c0f13; --surface: #141920; --surface-2: #1c232c; --ink: #edf0f3; --ink-2: #b6bec8; --muted: #8a939e;
+    --hair: #29313b; --axis: #45505c; --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --alert: #e05252; --alert-ink: #ff8a8a; --on-alert: #141920; --alert-wash: rgba(224, 82, 82, 0.15); --warn: #e8962e;
+    --warn-wash: rgba(232, 150, 46, 0.13); --good: #0ca30c; --good-ink: #2fbf2f; --focus: #6da7ec;
+    --demo-wash: rgba(57, 135, 229, 0.13); color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0c0f13; --surface: #141920; --surface-2: #1c232c; --ink: #edf0f3; --ink-2: #b6bec8; --muted: #8a939e;
+  --hair: #29313b; --axis: #45505c; --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+  --alert: #e05252; --alert-ink: #ff8a8a; --on-alert: #141920; --alert-wash: rgba(224, 82, 82, 0.15); --warn: #e8962e;
+  --warn-wash: rgba(232, 150, 46, 0.13); --good: #0ca30c; --good-ink: #2fbf2f; --focus: #6da7ec;
+  --demo-wash: rgba(57, 135, 229, 0.13); color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 24px 48px;
+}
+.wrap { max-width: 1320px; margin: 0 auto; display: grid; gap: 20px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 30px; font-weight: 700; line-height: 1.15; }
+h2 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.mono { font-family: var(--mono); }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+
+/* ---------- header ---------- */
+header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px 24px; }
+.title { display: grid; gap: 6px; min-width: 0; }
+.how { color: var(--ink-2); max-width: 70ch; font-size: 14px; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.btn {
+  border: 1px solid var(--hair); background: var(--surface); border-radius: 8px; padding: 8px 14px; cursor: pointer;
+  font-weight: 500; font-size: 14px; line-height: 1.2;
+}
+.btn:hover { background: var(--surface-2); }
+.btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn.primary:hover { opacity: 0.88; background: var(--ink); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.link {
+  display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2);
+  border: 1px solid var(--hair); border-radius: 999px; padding: 5px 12px; background: var(--surface);
+}
+.link .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.link.on .dot { background: var(--good); }
+.link.demo .dot { background: var(--s1); }
+.link.off .dot { background: var(--alert); }
+.note {
+  border-radius: 10px; padding: 10px 14px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 12px;
+  align-items: baseline; justify-content: space-between;
+}
+.note.demo { background: var(--demo-wash); color: var(--ink); }
+.note.err { background: var(--alert-wash); color: var(--alert-ink); }
+
+/* ---------- main grid ---------- */
+.main { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
+.card { background: var(--surface); border: 1px solid var(--hair); border-radius: 12px; min-width: 0; }
+.map-card { display: grid; gap: 0; overflow: hidden; }
+.map-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 16px; padding: 14px 16px 6px; }
+.map-head .sub { font-size: 13px; color: var(--muted); }
+#mapBox { position: relative; width: 100%; }
+#map { display: block; width: 100%; cursor: default; touch-action: manipulation; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 10px 16px 14px; font-size: 12.5px; color: var(--ink-2); border-top: 1px solid var(--hair); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.lg { display: inline-block; flex: none; }
+.lg.anchor { width: 10px; height: 10px; border: 1.5px solid var(--ink); background: var(--surface); }
+.lg.tag { width: 10px; height: 10px; border-radius: 50%; background: var(--ink); }
+.lg.alert { width: 10px; height: 10px; border-radius: 50%; background: var(--alert); }
+.lg.acc { width: 14px; height: 14px; border-radius: 50%; background: var(--surface-2); border: 1px solid var(--axis); }
+.lg.person { width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed var(--s1); }
+.lg.range { width: 18px; height: 0; border-top: 1.5px dashed var(--axis); }
+.lg.blocked { width: 18px; height: 0; border-top: 1.5px dashed var(--warn); }
+
+/* ---------- tag panel ---------- */
+.panel { display: grid; gap: 0; }
+.panel > section { padding: 14px 16px; display: grid; gap: 10px; min-width: 0; }
+.panel > section + section { border-top: 1px solid var(--hair); }
+.tags { display: grid; gap: 6px; }
+.tagbtn {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: center; text-align: left;
+  width: 100%; border: 1px solid var(--hair); background: var(--surface); border-radius: 10px; padding: 9px 12px; cursor: pointer;
+}
+.tagbtn:hover { background: var(--surface-2); }
+.tagbtn[aria-pressed="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.tagbtn .nm { font-weight: 600; font-family: var(--mono); font-size: 14px; display: flex; gap: 8px; align-items: center; min-width: 0; }
+.tagbtn .lpi { font-weight: 700; font-size: 20px; line-height: 1; text-align: right; }
+.tagbtn .lpi small { font-size: 11px; font-weight: 500; color: var(--muted); }
+.tagbtn .meta { font-size: 12.5px; color: var(--ink-2); min-width: 0; overflow-wrap: anywhere; }
+.tagbtn.alert { border-color: var(--alert); background: var(--alert-wash); }
+.tagbtn.alert[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--alert); }
+.pill {
+  display: inline-flex; align-items: center; font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.05em;
+  text-transform: uppercase; border-radius: 999px; padding: 1px 8px; background: var(--surface-2); color: var(--ink-2);
+  font-weight: 500; white-space: nowrap;
+}
+.pill.armed { background: var(--ink); color: var(--bg); }
+.pill.alert { background: var(--alert); color: var(--on-alert); }
+.pill.warn { background: var(--warn-wash); color: var(--warn); }
+.pill.stale { background: transparent; border: 1px solid var(--axis); color: var(--muted); }
+.banner {
+  border-radius: 10px; padding: 12px 14px; background: var(--alert-wash); border: 1px solid var(--alert);
+  display: grid; gap: 2px;
+}
+.banner strong { color: var(--alert-ink); font-size: 18px; letter-spacing: 0.02em; }
+.banner span { font-size: 13.5px; color: var(--ink-2); }
+.lpi-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.lpi-big { font-size: 44px; font-weight: 700; line-height: 1; }
+.lpi-big small { font-size: 15px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+.lpi-state { font-size: 13px; color: var(--ink-2); text-align: right; }
+.stack { position: relative; height: 18px; border-radius: 5px; background: var(--surface-2); overflow: visible; }
+.stack .fill { position: absolute; inset: 0; display: flex; border-radius: 5px; overflow: hidden; }
+.stack .seg { height: 100%; transition: width 0.4s ease; }
+.stack .tick { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ink); opacity: 0.7; }
+.ticks { position: relative; height: 16px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.comps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; font-size: 13px; }
+.comp { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.comp .sw { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+.comp .pts { margin-left: auto; font-family: var(--mono); font-size: 12px; }
+.comp.off { color: var(--muted); }
+.comp.off .sw { background: transparent !important; border: 1.5px solid var(--axis); }
+dl.facts { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 14px; font-size: 14px; }
+dl.facts dt { font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); padding-top: 3px; }
+dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font-size: 12.5px; border-radius: 999px; padding: 3px 10px; border: 1px solid var(--hair); color: var(--ink-2); }
+.chip.on { border-color: var(--warn); background: var(--warn-wash); color: var(--warn); font-weight: 600; }
+.chip.on.crit { border-color: var(--alert); background: var(--alert-wash); color: var(--alert-ink); }
+.empty { color: var(--ink-2); font-size: 14px; display: grid; gap: 6px; }
+
+/* ---------- lower row ---------- */
+.lower { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.lower .card { padding: 14px 16px; display: grid; gap: 10px; }
+.tablebox { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th { text-align: left; font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); font-weight: 500; padding: 4px 10px 6px 0; border-bottom: 1px solid var(--hair); white-space: nowrap; }
+td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--hair); white-space: nowrap; font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: 0; }
+td.st-used { color: var(--good-ink); }
+td.st-blocked { color: var(--warn); font-weight: 600; }
+td.st-none { color: var(--muted); }
+.log { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; max-height: 330px; overflow-y: auto; font-size: 13.5px; }
+.log li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--hair); }
+.log li:last-child { border-bottom: 0; }
+.log time { font-family: var(--mono); font-size: 12px; color: var(--muted); padding-top: 1px; }
+.log .tx { min-width: 0; overflow-wrap: anywhere; }
+.log .who { font-family: var(--mono); font-size: 12px; color: var(--ink-2); margin-right: 6px; }
+.log li.alert .tx { color: var(--alert-ink); font-weight: 600; }
+.log li.warn .tx { color: var(--warn); }
+.foot { font-size: 12.5px; color: var(--muted); max-width: 90ch; }
+
+@media (max-width: 960px) {
+  .main, .lower { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 480px) {
+  h1 { font-size: 25px; }
+  .comps { grid-template-columns: minmax(0, 1fr); }
+  .lpi-big { font-size: 38px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stack .seg { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title">
+      <p class="eyebrow">VictimTag · command post</p>
+      <h1>Live victim map</h1>
+      <p class="how">Plug any FTM anchor into this computer with USB, press <b>Connect anchor</b> and pick its port.
+        Every tag in range appears with its position and Life Probability Index, updated every 2 seconds.</p>
+    </div>
+    <div class="controls">
+      <span class="link demo" id="linkState"><span class="dot"></span><span id="linkText">Demo data</span></span>
+      <button class="btn primary" id="btnConnect" type="button">Connect anchor</button>
+      <button class="btn" id="btnDemo" type="button">Stop demo</button>
+    </div>
+  </header>
+
+  <div class="note demo" id="demoNote">
+    <span><b>Demo:</b> two simulated tags in a 6 × 5 m room, running faster than a real tag. TAG-01 finds a victim; A3's path gets blocked for a while.</span>
+    <span class="muted">Connect an anchor to replace it with real tags.</span>
+  </div>
+  <div class="note err" id="errNote" hidden><span id="errText"></span></div>
+
+  <div class="main">
+    <div class="card map-card">
+      <div class="map-head">
+        <h2>Floor map</h2>
+        <span class="sub" id="mapSub">grid 1 m</span>
+      </div>
+      <div id="mapBox"><canvas id="map" role="img" aria-label="Floor map"></canvas></div>
+      <div class="legend">
+        <span><i class="lg anchor"></i>anchor</span>
+        <span><i class="lg tag"></i>tag</span>
+        <span><i class="lg alert"></i>tag with victim alert</span>
+        <span><i class="lg acc"></i>position ± accuracy</span>
+        <span><i class="lg person"></i>person within radar distance</span>
+        <span><i class="lg range"></i>measured range</span>
+        <span><i class="lg blocked"></i>blocked path, left out</span>
+      </div>
+    </div>
+
+    <div class="card panel">
+      <section>
+        <h2>Tags</h2>
+        <div class="tags" id="tagList"></div>
+      </section>
+      <section id="detail"></section>
+    </div>
+  </div>
+
+  <div class="lower">
+    <div class="card">
+      <h2 id="anchorsTitle">Anchors</h2>
+      <div class="tablebox">
+        <table>
+          <thead><tr><th>Anchor</th><th>Position x, y</th><th>Height</th><th>Floor range</th><th>Signal</th><th>In the fix</th></tr></thead>
+          <tbody id="anchorRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Events</h2>
+      <ul class="log" id="log"></ul>
+    </div>
+  </div>
+
+  <p class="foot">The position is the tag's. The radar sees the person up to 3 m from the tag, in an unknown direction, so search inside the dashed ring.
+    Accuracy is about ±0.5 m in line of sight after calibration and worse through rubble; an anchor whose path is blocked is left out when four or more answer.
+    Web Serial needs Chrome or Edge on a computer.</p>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const STATES = ['STARTING', 'PLACING', 'HOLD-OFF', 'SETTLING', 'ARMED'];
+  const COMPONENTS = [
+    { bit: 1, name: 'Radar presence', pts: 40, color: '--s1' },
+    { bit: 2, name: 'Breathing', pts: 15, color: '--s2' },
+    { bit: 4, name: 'CO₂ rise', pts: 25, color: '--s3' },
+    { bit: 8, name: 'IMU movement', pts: 20, color: '--s4' },
+  ];
+  const LOC_TEXT = {
+    off: 'localization off', no_anchors: 'no anchors found', searching: 'searching (fewer than 3 anchors)',
+    fix: 'fixed', poor_geometry: 'fixed, poor anchor geometry', wifi_fail: 'Wi-Fi did not start',
+  };
+  const STALE_MS = 10000;
+  const TRAIL = 24;
+
+  const S = {
+    tags: new Map(),        // node -> {node, pkt, lastMs, lost, trail}
+    anchors: new Map(),     // id -> {id, x, y, z}
+    base: null,             // last heartbeat of the anchor on USB
+    selected: null,
+    mode: 'demo',           // demo | serial | idle
+    warnedBase: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const canvas = $('map');
+  const ctx = canvas.getContext('2d');
+
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return el;
+  }
+  const f1 = (v) => Number(v).toFixed(1);
+  const f2 = (v) => Number(v).toFixed(2);
+  const hasFix = (p) => p && (p.loc === 'fix' || p.loc === 'poor_geometry');
+  const clock = () => new Date().toLocaleTimeString([], { hour12: false });
+  const ageText = (ms) => ms < 1500 ? 'just now' : `${Math.round(ms / 1000)} s ago`;
+  function compText(mask) {
+    const on = COMPONENTS.filter((c) => mask & c.bit).map((c) => c.name.toLowerCase());
+    return on.length ? on.join(' + ') : 'nothing detected';
+  }
+
+  // ---------------- events ----------------
+  const logItems = [];
+  function log(sev, who, text) {
+    logItems.unshift({ t: clock(), sev, who, text });
+    if (logItems.length > 200) logItems.pop();
+    renderLog();
+  }
+  function renderLog() {
+    const ul = $('log');
+    ul.replaceChildren(...logItems.map((e) =>
+      h('li', { class: e.sev }, h('time', null, e.t),
+        h('span', { class: 'tx' }, e.who ? h('span', { class: 'who' }, e.who) : null, e.text))));
+    if (!logItems.length) ul.append(h('li', null, h('time', null, '--:--:--'), h('span', { class: 'tx muted' }, 'No events yet.')));
+  }
+
+  function diffEvents(node, prev, p) {
+    if (!prev) {
+      const where = hasFix(p) ? `, at x ${f2(p.x)} m, y ${f2(p.y)} m` : '';
+      log('info', node, `Heard via anchor A${p.via}${p.rssi ? ` (${p.rssi} dBm)` : ''}: ${p.state}, LPI ${p.lpi}${where}`);
+      if (p.alert) log('alert', node, `VICTIM ALERT, LPI ${p.lpi}: ${compText(p.components)}`);
+      return;
+    }
+    if (prev.state !== p.state) log('info', node, `${prev.state} → ${p.state}`);
+    for (const c of COMPONENTS) {
+      if ((p.components & c.bit) && !(prev.components & c.bit)) log('info', node, `${c.name} +${c.pts} → LPI ${p.lpi}`);
+    }
+    if (p.alert && !prev.alert) {
+      const where = hasFix(p) ? ` at x ${f2(p.x)} m, y ${f2(p.y)} m (±${f1(p.err)} m)` : ', position not known yet';
+      log('alert', node, `VICTIM ALERT${where}. LPI ${p.lpi}: ${compText(p.components)}`);
+    }
+    if (!p.alert && prev.alert) {
+      log('info', node, p.state === 'PLACING' ? 'Alert cleared: the tag was picked up' : `Alert cleared, LPI ${p.lpi}`);
+    }
+    if (hasFix(p) && !hasFix(prev)) log('info', node, `Position found: x ${f2(p.x)} m, y ${f2(p.y)} m (±${f1(p.err)} m, ${p.used} anchors)`);
+    if (!hasFix(p) && hasFix(prev)) {
+      log(p.state === 'PLACING' ? 'info' : 'warn', node, p.state === 'PLACING' ? 'Position cleared: the tag is being moved' : `Position lost: ${LOC_TEXT[p.loc] || p.loc}`);
+    }
+    if (p.loc === 'poor_geometry' && prev.loc !== 'poor_geometry') log('warn', node, 'Poor anchor geometry: spread the anchors around the area');
+    const wasOut = new Set((prev.anchors || []).filter((a) => a.outlier).map((a) => a.id));
+    for (const a of p.anchors || []) {
+      if (a.outlier && !wasOut.has(a.id)) log('warn', node, `A${a.id} left out: its range is too long (blocked or reflected path)`);
+    }
+    if (p.collapse && !prev.collapse) log('alert', node, 'SECONDARY COLLAPSE detected near the tag: warn the team');
+    if (p.shift && !prev.shift) log('warn', node, 'Structural shift: the tag tilted');
+    if (p.vibration && !prev.vibration) log('warn', node, 'Ambient vibration (machinery?): IMU knocks are ignored');
+  }
+
+  // ---------------- messages (serial and demo use the same path) ----------------
+  function handleMessage(m) {
+    if (!m || typeof m !== 'object') return;
+    const now = performance.now();
+    if (m.type === 'anchor') {
+      const first = !S.base || S.base.id !== m.id;
+      S.base = m;
+      if (m.configured && m.id) S.anchors.set(m.id, { id: m.id, x: +m.x, y: +m.y, z: +m.z });
+      if (first) log('info', '', `Base anchor A${m.id} on USB, channel ${m.channel} (${m.ssid})`);
+      if (!m.configured && !S.warnedBase) {
+        S.warnedBase = true;
+        log('warn', '', 'The anchor on USB is not set up: type "id <n>" and "pos <x> <y> <h>" in its Serial Monitor');
+      }
+      $('linkText').textContent = S.mode === 'demo' ? 'Demo data' : `Connected to A${m.id || '?'}`;
+    } else if (m.type === 'tag' && typeof m.node === 'string') {
+      const t = S.tags.get(m.node) || { node: m.node, pkt: null, lastMs: 0, lost: false, trail: [] };
+      diffEvents(m.node, t.pkt, m);
+      if (t.lost) log('info', m.node, 'Heard again');
+      t.pkt = m;
+      t.lastMs = now;
+      t.lost = false;
+      if (hasFix(m)) {
+        t.trail.push({ x: +m.x, y: +m.y });
+        if (t.trail.length > TRAIL) t.trail.shift();
+      } else if (m.state === 'PLACING') {
+        t.trail = [];
+      }
+      S.tags.set(m.node, t);
+      for (const a of m.anchors || []) S.anchors.set(a.id, { id: a.id, x: +a.x, y: +a.y, z: +a.z });
+      if (!S.selected || !S.tags.has(S.selected)) S.selected = m.node;
+    } else if (m.type === 'tag_lost' && S.tags.has(m.node)) {
+      const t = S.tags.get(m.node);
+      if (!t.lost) log('warn', m.node, `Not heard for ${m.age_s} s: out of radio range, or its battery is flat`);
+      t.lost = true;
+    } else {
+      return;
+    }
+    scheduleRender();
+  }
+
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; renderAll(); });
+  }
+  function renderAll() {
+    renderTags();
+    renderDetail();
+    renderAnchors();
+    draw();
+  }
+
+  // ---------------- tag list ----------------
+  function sortedTags() {
+    return [...S.tags.values()].sort((a, b) => (b.pkt.alert - a.pkt.alert) || (b.pkt.lpi - a.pkt.lpi) || a.node.localeCompare(b.node));
+  }
+  function isStale(t) { return t.lost || performance.now() - t.lastMs > STALE_MS; }
+  function statePill(t) {
+    if (isStale(t)) return h('span', { class: 'pill stale' }, 'not heard');
+    if (t.pkt.alert) return h('span', { class: 'pill alert' }, 'alert');
+    return h('span', { class: `pill${t.pkt.state === 'ARMED' ? ' armed' : ''}` }, t.pkt.state);
+  }
+  function renderTags() {
+    const box = $('tagList');
+    const tags = sortedTags();
+    const focused = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.node : null;
+    if (!tags.length) {
+      box.replaceChildren(h('div', { class: 'empty' },
+        h('p', null, S.mode === 'serial' ? 'Connected. Waiting for the first tag packet.' : 'No tags yet.'),
+        h('p', { class: 'muted' }, 'A running tag sends every 2 s. If none appears, check that the tag and the anchors use the same Wi-Fi channel.')));
+      return;
+    }
+    box.replaceChildren(...tags.map((t) => {
+      const p = t.pkt;
+      const pos = hasFix(p) ? `x ${f2(p.x)}, y ${f2(p.y)} m ±${f1(p.err)}` : (LOC_TEXT[p.loc] || p.loc);
+      return h('button', {
+        class: `tagbtn${p.alert && !isStale(t) ? ' alert' : ''}`, type: 'button', 'aria-pressed': String(t.node === S.selected),
+        'data-node': t.node,
+        onclick: () => { S.selected = t.node; renderAll(); },
+      },
+      h('span', { class: 'nm' }, t.node, statePill(t)),
+      h('span', { class: 'lpi num' }, String(p.lpi), h('small', null, ' LPI')),
+      h('span', { class: 'meta', style: 'grid-column: 1 / -1' }, pos, ' · ', ageText(performance.now() - t.lastMs)));
+    }));
+    if (focused) {
+      const again = [...box.querySelectorAll('button')].find((b) => b.dataset.node === focused);
+      if (again) again.focus();
+    }
+  }
+
+  // ---------------- tag detail ----------------
+  function renderDetail() {
+    const box = $('detail');
+    const t = S.selected ? S.tags.get(S.selected) : null;
+    if (!t) {
+      box.replaceChildren(h('h2', null, 'Tag detail'), h('p', { class: 'muted' }, 'Select a tag to see its readings.'));
+      return;
+    }
+    const p = t.pkt;
+    const kids = [];
+    if (p.alert) {
+      kids.push(h('div', { class: 'banner', role: 'status' },
+        h('strong', null, 'VICTIM ALERT'),
+        h('span', null, `${compText(p.components)}${p.latched ? '. Held through a fall of the score' : ''}`)));
+    }
+    // LPI
+    const stack = h('div', { class: 'stack', 'aria-label': `LPI ${p.lpi} of 100` });
+    const fill = h('div', { class: 'fill' });
+    for (const c of COMPONENTS) if (p.components & c.bit) fill.append(h('div', { class: 'seg', style: `width:${c.pts}%;background:var(${c.color})` }));
+    stack.append(fill, h('i', { class: 'tick', style: 'left:calc(60% - 1px)' }), h('i', { class: 'tick', style: 'left:calc(75% - 1px)' }));
+    const stateLine = p.state === 'ARMED' ? (p.alert ? 'alert on at 75, held down to 60' : 'armed: scoring')
+      : p.state === 'PLACING' ? 'being handled: no scoring'
+      : p.state === 'STARTING' ? 'starting up' : `${p.state.toLowerCase()}: scoring starts when armed`;
+    kids.push(h('div', { class: 'lpi-row' },
+      h('div', null, h('p', { class: 'eyebrow' }, 'Life Probability Index'),
+        h('p', { class: 'lpi-big num' }, String(p.lpi), h('small', null, '/ 100'))),
+      h('p', { class: 'lpi-state' }, h('span', { class: 'mono' }, p.state), h('br'), stateLine)));
+    kids.push(h('div', null, stack, h('div', { class: 'ticks' },
+      h('span', { style: 'left:60%' }, '60'), h('span', { style: 'left:75%' }, '75'))));
+    kids.push(h('div', { class: 'comps' }, COMPONENTS.map((c) => {
+      const on = !!(p.components & c.bit);
+      return h('div', { class: `comp${on ? '' : ' off'}` }, h('i', { class: 'sw', style: `background:var(${c.color})` }), c.name,
+        h('span', { class: 'pts' }, on ? `+${c.pts}` : `0/${c.pts}`));
+    })));
+    // readings
+    const pos = hasFix(p)
+      ? `x ${f2(p.x)} m, y ${f2(p.y)} m, ±${f1(p.err)} m (${p.used} anchors${p.loc === 'poor_geometry' ? ', poor geometry' : ''})`
+      : (LOC_TEXT[p.loc] || p.loc);
+    const radar = !p.radar_ok ? 'not responding'
+      : p.presence ? `person at ${f2(p.target_m)} m from the tag` : 'nobody in view';
+    const breath = !p.radar_ok ? '—' : p.breathing && p.bpm > 0 ? `${f1(p.bpm)} breaths/min` : 'no rhythm';
+    const co2 = !p.co2_ok ? 'not ready' : `${p.co2_ppm} ppm${p.co2_rise ? ', rising' : ''}`;
+    const climate = p.co2_ok ? `${f1(p.temp_c)} °C, ${p.rh} % RH` : '—';
+    const imu = !p.imu_ok ? 'not ready' : p.imu_move ? 'movement / knocks felt' : 'still';
+    const age = performance.now() - t.lastMs;
+    const link = `via A${p.via}${p.rssi ? `, ${p.rssi} dBm` : ''}, ${ageText(age)}, packet #${p.seq}`;
+    kids.push(h('dl', { class: 'facts' },
+      h('dt', null, 'Position'), h('dd', null, pos),
+      h('dt', null, 'Radar'), h('dd', null, radar),
+      h('dt', null, 'Breathing'), h('dd', null, breath),
+      h('dt', null, 'CO₂'), h('dd', null, co2),
+      h('dt', null, 'Air'), h('dd', null, climate),
+      h('dt', null, 'IMU'), h('dd', null, imu),
+      h('dt', null, 'Radio'), h('dd', { id: 'linkAge' }, isStale(t) ? `not heard for ${Math.round(age / 1000)} s` : link)));
+    kids.push(h('div', null, h('p', { class: 'eyebrow', style: 'margin-bottom:6px' }, 'Safety'),
+      h('div', { class: 'chips' },
+        h('span', { class: `chip${p.collapse ? ' on crit' : ''}` }, p.collapse ? 'Secondary collapse' : 'No collapse'),
+        h('span', { class: `chip${p.shift ? ' on' : ''}` }, p.shift ? 'Structural shift' : 'No shift'),
+        h('span', { class: `chip${p.vibration ? ' on' : ''}` }, p.vibration ? 'Vibration' : 'No vibration'))));
+    box.replaceChildren(h('h2', { class: 'mono' }, t.node), ...kids);
+  }
+
+  // ---------------- anchors table ----------------
+  function renderAnchors() {
+    const t = S.selected ? S.tags.get(S.selected) : null;
+    const seen = new Map(((t && t.pkt.anchors) || []).map((a) => [a.id, a]));
+    $('anchorsTitle').textContent = t ? `Anchors, as ${t.node} measures them` : 'Anchors';
+    const ids = [...S.anchors.keys()].sort((a, b) => a - b);
+    const rows = ids.map((id) => {
+      const a = S.anchors.get(id);
+      const m = seen.get(id);
+      const base = S.base && S.base.id === id;
+      let st = 'not heard by this tag', cls = 'st-none';
+      if (m && m.outlier) { st = 'left out: blocked path'; cls = 'st-blocked'; }
+      else if (m && m.used) { st = 'used'; cls = 'st-used'; }
+      else if (m && m.fresh) st = 'ranged, not in fix';
+      else if (m) st = 'no answer';
+      return h('tr', null,
+        h('td', { class: 'mono' }, `A${id}${base ? ' · USB' : ''}`),
+        h('td', null, `${f2(a.x)}, ${f2(a.y)} m`),
+        h('td', null, `${f2(a.z)} m`),
+        h('td', null, m && m.fresh && m.r > 0 ? `${f2(m.r)} m` : '—'),
+        h('td', null, m && m.rssi ? `${m.rssi} dBm` : '—'),
+        h('td', { class: cls }, st));
+    });
+    if (!rows.length) rows.push(h('tr', null, h('td', { colspan: '6', class: 'st-none' }, 'No anchors known yet. They appear with the first tag packet.')));
+    $('anchorRows').replaceChildren(...rows);
+  }
+
+  // ---------------- map ----------------
+  function tok() {
+    const cs = getComputedStyle(document.documentElement);
+    const g = (n) => cs.getPropertyValue(n).trim();
+    return {
+      surface: g('--surface'), surface2: g('--surface-2'), ink: g('--ink'), ink2: g('--ink-2'), muted: g('--muted'),
+      hair: g('--hair'), axis: g('--axis'), s1: g('--s1'), alert: g('--alert'), warn: g('--warn'), focus: g('--focus'),
+      mono: g('--mono'), font: g('--font'),
+    };
+  }
+  let view = null;   // last projection, for clicks
+  function bounds() {
+    const xs = [], ys = [];
+    for (const a of S.anchors.values()) { xs.push(a.x); ys.push(a.y); }
+    for (const t of S.tags.values()) {
+      if (!hasFix(t.pkt)) continue;
+      const r = Math.min(Math.max(+t.pkt.err, t.pkt.presence ? +t.pkt.target_m : 0), 4);
+      xs.push(t.pkt.x - r, t.pkt.x + r); ys.push(t.pkt.y - r, t.pkt.y + r);
+    }
+    if (!xs.length) return { minX: 0, maxX: 6, minY: 0, maxY: 5 };
+    let minX = Math.min(...xs) - 0.8, maxX = Math.max(...xs) + 0.8, minY = Math.min(...ys) - 0.8, maxY = Math.max(...ys) + 0.8;
+    const grow = (lo, hi) => { const d = Math.max(0, 4 - (hi - lo)) / 2; return [lo - d, hi + d]; };
+    [minX, maxX] = grow(minX, maxX);
+    [minY, maxY] = grow(minY, maxY);
+    return { minX, maxX, minY, maxY };
+  }
+  function draw() {
+    const c = tok();
+    const box = $('mapBox');
+    const W = Math.max(280, box.clientWidth);
+    const b = bounds();
+    const spanX = b.maxX - b.minX, spanY = b.maxY - b.minY;
+    const L = 42, R = 16, T = 16, B = 30;
+    const maxH = Math.max(300, Math.min(640, window.innerHeight * 0.72));
+    const H = Math.round(Math.min(maxH, Math.max(260, (W - L - R) * spanY / spanX + T + B)));
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    canvas.style.height = `${H}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = c.surface;
+    ctx.fillRect(0, 0, W, H);
+    const k = Math.min((W - L - R) / spanX, (H - T - B) / spanY);
+    const ox = L + ((W - L - R) - spanX * k) / 2, oy = T + ((H - T - B) - spanY * k) / 2;
+    const X = (x) => ox + (x - b.minX) * k;
+    const Y = (y) => oy + (b.maxY - y) * k;
+    view = { X, Y, k };
+    const step = Math.max(spanX, spanY) <= 14 ? 1 : Math.max(spanX, spanY) <= 32 ? 2 : 5;
+    $('mapSub').textContent = `grid ${step} m · x to the right, y up`;
+
+    // grid
+    ctx.lineWidth = 1;
+    ctx.font = `11px ${c.mono}`;
+    ctx.fillStyle = c.muted;
+    ctx.strokeStyle = c.hair;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let gx = Math.ceil(b.minX / step) * step; gx <= b.maxX + 1e-9; gx += step) {
+      const px = Math.round(X(gx)) + 0.5;
+      ctx.globalAlpha = gx === 0 ? 1 : 0.85;
+      ctx.beginPath(); ctx.moveTo(px, Y(b.maxY)); ctx.lineTo(px, Y(b.minY)); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillText(String(Math.round(gx)), px, Y(b.minY) + 6);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let gy = Math.ceil(b.minY / step) * step; gy <= b.maxY + 1e-9; gy += step) {
+      const py = Math.round(Y(gy)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(X(b.minX), py); ctx.lineTo(X(b.maxX), py); ctx.stroke();
+      ctx.fillText(String(Math.round(gy)), X(b.minX) - 7, py);
+    }
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText('m', 6, H - 9);
+
+    const sel = S.selected ? S.tags.get(S.selected) : null;
+    // range circles of the selected tag
+    if (sel) {
+      for (const a of sel.pkt.anchors || []) {
+        if (!a.fresh || !(a.r > 0)) continue;
+        ctx.beginPath();
+        ctx.arc(X(a.x), Y(a.y), a.r * k, 0, Math.PI * 2);
+        ctx.setLineDash([5, 5]);
+        ctx.strokeStyle = a.outlier ? c.warn : c.axis;
+        ctx.lineWidth = a.outlier ? 1.6 : 1.2;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    // anchors
+    for (const a of S.anchors.values()) {
+      const px = X(a.x), py = Y(a.y);
+      const m = sel && (sel.pkt.anchors || []).find((q) => q.id === a.id);
+      ctx.fillStyle = c.surface;
+      ctx.strokeStyle = m && m.outlier ? c.warn : c.ink;
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(px - 5.5, py - 5.5, 11, 11);
+      ctx.strokeRect(px - 5.5, py - 5.5, 11, 11);
+      if (S.base && S.base.id === a.id) {
+        ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI * 2); ctx.strokeStyle = c.axis; ctx.lineWidth = 1.2; ctx.stroke();
+      }
+      const label = `A${a.id}${S.base && S.base.id === a.id ? ' USB' : ''}${m && m.outlier ? ' blocked' : ''}`;
+      ctx.font = `500 11.5px ${c.mono}`;
+      ctx.fillStyle = m && m.outlier ? c.warn : c.ink2;
+      const right = px > (ox + spanX * k / 2);
+      ctx.textAlign = right ? 'right' : 'left';
+      ctx.textBaseline = py > oy + spanY * k / 2 ? 'top' : 'bottom';
+      ctx.fillText(label, px + (right ? -9 : 9), py + (ctx.textBaseline === 'top' ? 7 : -7));
+    }
+    // tags
+    const tags = sortedTags().reverse();   // alerts drawn last, on top
+    let drawn = 0;
+    for (const t of tags) {
+      const p = t.pkt;
+      if (!hasFix(p)) continue;
+      drawn++;
+      const stale = isStale(t);
+      const col = p.alert && !stale ? c.alert : c.ink;
+      const px = X(p.x), py = Y(p.y);
+      // trail
+      ctx.fillStyle = col;
+      ctx.globalAlpha = 0.18;
+      for (const q of t.trail.slice(0, -1)) { ctx.beginPath(); ctx.arc(X(q.x), Y(q.y), 2, 0, Math.PI * 2); ctx.fill(); }
+      // accuracy
+      ctx.globalAlpha = stale ? 0.05 : 0.10;
+      ctx.beginPath(); ctx.arc(px, py, Math.max(4, p.err * k), 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 0.35;
+      ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.stroke();
+      ctx.globalAlpha = 1;
+      // person within radar distance
+      if (p.presence && p.target_m > 0 && !stale) {
+        ctx.beginPath(); ctx.arc(px, py, p.target_m * k, 0, Math.PI * 2);
+        ctx.setLineDash([3, 4]); ctx.strokeStyle = c.s1; ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+      }
+      // selection ring and dot
+      if (t.node === S.selected) {
+        ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI * 2); ctx.strokeStyle = c.focus; ctx.lineWidth = 2; ctx.stroke();
+      }
+      ctx.beginPath(); ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = stale ? c.surface : col; ctx.fill();
+      ctx.strokeStyle = stale ? c.muted : c.surface; ctx.lineWidth = 2; ctx.stroke();
+      // label
+      const text = `${t.node}  LPI ${p.lpi}${p.alert && !stale ? '  ALERT' : ''}`;
+      ctx.font = `600 12px ${c.mono}`;
+      const tw = ctx.measureText(text).width;
+      let lx = px + 14, ly = py - 14;
+      if (lx + tw + 8 > W - 4) lx = px - 14 - tw - 8;
+      if (ly - 10 < 2) ly = py + 24;
+      ctx.fillStyle = c.surface;
+      ctx.globalAlpha = 0.9;
+      ctx.fillRect(lx - 4, ly - 11, tw + 8, 16);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = p.alert && !stale ? c.alert : (stale ? c.muted : c.ink);
+      ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      ctx.fillText(text, lx, ly + 1);
+    }
+    if (!drawn) {
+      ctx.font = `14px ${c.font}`;
+      ctx.fillStyle = c.muted;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const msg = !S.tags.size ? (S.anchors.size ? 'Waiting for a tag' : 'Waiting for data from the anchor')
+        : 'No tag has a position yet: it needs 3 anchors answering';
+      ctx.fillText(msg, ox + spanX * k / 2, oy + spanY * k / 2);
+    }
+    // text description for screen readers
+    const desc = sortedTags().map((t) => `${t.node} ${hasFix(t.pkt) ? `at x ${f1(t.pkt.x)} y ${f1(t.pkt.y)} m` : 'no position'}, LPI ${t.pkt.lpi}${t.pkt.alert ? ', victim alert' : ''}`);
+    canvas.setAttribute('aria-label', `Floor map with ${S.anchors.size} anchors. ${desc.join('; ') || 'No tags.'}`);
+  }
+  canvas.addEventListener('click', (e) => {
+    if (!view) return;
+    const r = canvas.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    let best = null, bd = 18;
+    for (const t of S.tags.values()) {
+      if (!hasFix(t.pkt)) continue;
+      const d = Math.hypot(view.X(t.pkt.x) - mx, view.Y(t.pkt.y) - my);
+      if (d < bd) { bd = d; best = t.node; }
+    }
+    if (best) { S.selected = best; renderAll(); }
+  });
+
+  // ---------------- Web Serial ----------------
+  let port = null, reader = null, pipeDone = null;
+  function showError(text) { $('errText').textContent = text; $('errNote').hidden = !text; }
+  function setLink(kind, text) {
+    $('linkState').className = `link ${kind}`;
+    $('linkText').textContent = text;
+  }
+  function resetData() {
+    S.tags.clear(); S.anchors.clear(); S.base = null; S.selected = null; S.warnedBase = false;
+    logItems.length = 0;
+    renderLog();
+    renderAll();
+  }
+  async function connect() {
+    showError('');
+    if (!('serial' in navigator)) {
+      showError('This browser has no Web Serial. Open VictimMap.html in Chrome or Edge on a computer.');
+      return;
+    }
+    let p;
+    try {
+      p = await navigator.serial.requestPort();
+      await p.open({ baudRate: 115200 });
+    } catch (err) {
+      if (err && err.name === 'NotFoundError') return;   // the port chooser was closed
+      showError(err && err.name === 'SecurityError'
+        ? 'The browser blocked the serial port here. Open VictimMap.html from the BaseStation folder in Chrome or Edge.'
+        : `Could not open the port: ${err && err.message ? err.message : err}. Close the Arduino Serial Monitor first.`);
+      return;
+    }
+    stopDemo(false);
+    resetData();
+    port = p;
+    S.mode = 'serial';
+    setLink('on', 'Connected');
+    $('btnConnect').textContent = 'Disconnect';
+    log('info', '', 'Connected to the anchor on USB (115200 baud)');
+    readLoop();
+  }
+  async function readLoop() {
+    const decoder = new TextDecoderStream();
+    pipeDone = port.readable.pipeTo(decoder.writable).catch(() => {});
+    reader = decoder.readable.getReader();
+    let buf = '';
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          handleLine(line);
+        }
+        if (buf.length > 8192) buf = '';
+      }
+    } catch (err) {
+      log('warn', '', `Serial read stopped: ${err && err.message ? err.message : err}`);
+    }
+    await closePort();
+  }
+  function handleLine(line) {
+    if (line.startsWith('{')) {
+      try { handleMessage(JSON.parse(line)); } catch (e) { /* partial line after connecting */ }
+    } else if (line.includes('[FAULT]')) {
+      log('warn', '', line.replace(/^\[FAULT\]\s*/, 'Anchor: '));
+    }
+  }
+  async function closePort() {
+    if (!port) return;
+    const p = port;
+    port = null;
+    try { if (reader) await reader.cancel(); } catch (e) { /* already closed */ }
+    try { if (pipeDone) await pipeDone; } catch (e) { /* ignore */ }
+    try { await p.close(); } catch (e) { /* unplugged */ }
+    reader = null;
+    S.mode = 'idle';
+    setLink('off', 'Disconnected');
+    $('btnConnect').textContent = 'Connect anchor';
+    log('warn', '', 'Anchor disconnected');
+  }
+  if ('serial' in navigator) {
+    navigator.serial.addEventListener('disconnect', (e) => { if (port && e.target === port) closePort(); });
+  }
+  $('btnConnect').addEventListener('click', () => (port ? closePort() : connect()));
+
+  // ---------------- demo ----------------
+  // Synthetic packets in the anchor's own JSON format, sent through handleMessage.
+  const DEMO_ANCHORS = [
+    { id: 1, x: 0, y: 0, z: 1.2 }, { id: 2, x: 6, y: 0, z: 1.2 }, { id: 3, x: 6, y: 5, z: 1.2 }, { id: 4, x: 0, y: 5, z: 1.2 },
+  ];
+  const LOOP_S = 60;
+  let demoTimer = null, demoT = 0, demoSeq = 0;
+  const gauss = () => { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  function demoTag(node, tx, ty, t, story) {
+    const st = story(t);
+    const anchors = DEMO_ANCHORS.map((a) => {
+      const floor = Math.hypot(tx - a.x, ty - a.y);
+      const blocked = !!(st.blocked && st.blocked === a.id);
+      const fresh = st.loc !== 'searching' || t > 1;
+      return {
+        id: a.id, x: a.x, y: a.y, z: a.z, r: fresh ? +(floor + 0.12 * gauss() + (blocked ? 2.6 : 0)).toFixed(2) : 0,
+        rssi: Math.round(-38 - 16 * Math.log10(Math.max(floor, 0.5)) - (blocked ? 9 : 0) + gauss()),
+        fresh, used: st.loc === 'fix' && !blocked, outlier: st.loc === 'fix' && blocked,
+      };
+    });
+    const fix = st.loc === 'fix';
+    return {
+      type: 'tag', via: 1, rssi: Math.round(-52 - 4 * Math.random()), node, seq: demoSeq++, uptime_s: Math.round(t + 30),
+      state: st.state, lpi: st.lpi, components: st.comp, alert: st.alert, latched: false,
+      radar_ok: true, presence: !!(st.comp & 1), breathing: !!(st.comp & 2), target_m: st.comp & 1 ? 1.6 + 0.05 * gauss() : 0,
+      bpm: st.comp & 2 ? 14.5 + 0.4 * gauss() : 0, co2_ok: true, co2_rise: !!(st.comp & 4), co2_ppm: Math.round(st.co2),
+      temp_c: 29.4, rh: 63, imu_ok: st.state !== 'STARTING', imu_move: !!(st.comp & 8), vibration: !!st.vibration,
+      shift: false, collapse: false, loc: st.loc,
+      x: fix ? tx + st.jit * gauss() : 0, y: fix ? ty + st.jit * gauss() : 0, err: fix ? st.err : 0,
+      used: fix ? (st.blocked ? 3 : 4) : 0, anchors,
+    };
+  }
+  function storyVictim(t) {
+    const s = { state: 'ARMED', lpi: 0, comp: 0, alert: false, loc: 'fix', err: 0.4, jit: 0.1, co2: 470, blocked: 0 };
+    if (t < 4) Object.assign(s, { state: 'PLACING', loc: 'searching' });
+    else if (t < 9) Object.assign(s, { state: 'HOLD-OFF', err: 0.9 - (t - 4) * 0.08, jit: 0.25 });
+    else if (t < 13) s.state = 'SETTLING';
+    if (s.state === 'ARMED') {
+      if (t >= 15) s.comp |= 1;
+      if (t >= 22) s.comp |= 4;
+      if (t >= 27) s.comp |= 8;
+      if (t >= 33) s.comp |= 2;
+      s.lpi = COMPONENTS.reduce((n, c) => n + (s.comp & c.bit ? c.pts : 0), 0);
+      s.alert = t >= 30;
+      s.co2 = t >= 19 ? 470 + (t - 19) * 7 : 470;
+      if (t >= 38 && t < 48) Object.assign(s, { blocked: 3, err: 0.55 });
+    }
+    return s;
+  }
+  function storyEmpty(t) {
+    return { state: 'ARMED', lpi: 0, comp: 0, alert: false, loc: 'fix', err: 0.45, jit: 0.1, co2: 455, blocked: 0, vibration: t >= 42 && t < 50 };
+  }
+  function demoStep() {
+    if (demoT === 0) {
+      handleMessage({ type: 'anchor', id: 1, x: 0, y: 0, z: 1.2, channel: 1, ssid: 'VTA1_0_0_120', mac: 'demo', uptime_s: 600, tags: 2, packets: demoSeq, bad_packets: 0, configured: true });
+    }
+    handleMessage(demoTag('TAG-01', 3.8, 2.1, demoT, storyVictim));
+    if (demoT >= 2) handleMessage(demoTag('TAG-02', 1.3, 3.8, demoT, storyEmpty));
+    demoT += 1;
+    if (demoT >= LOOP_S) {
+      demoT = 0;
+      log('info', '', 'Demo restarted');
+    }
+  }
+  function startDemo() {
+    resetData();
+    S.mode = 'demo';
+    demoT = 0;
+    setLink('demo', 'Demo data');
+    $('demoNote').hidden = false;
+    $('btnDemo').textContent = 'Stop demo';
+    S.selected = 'TAG-01';
+    demoStep();
+    demoTimer = setInterval(demoStep, 1000);
+  }
+  function stopDemo(clear = true) {
+    if (demoTimer) clearInterval(demoTimer);
+    demoTimer = null;
+    $('demoNote').hidden = true;
+    $('btnDemo').textContent = 'Play demo';
+    if (clear) {
+      resetData();
+      S.mode = 'idle';
+      setLink('off', 'Not connected');
+    }
+  }
+  $('btnDemo').addEventListener('click', () => {
+    if (demoTimer) stopDemo();
+    else { if (port) closePort(); startDemo(); }
+  });
+
+  // ---------------- housekeeping ----------------
+  setInterval(() => { if (S.tags.size) { renderTags(); renderDetail(); draw(); } }, 1000);   // packet ages, stale tags
+  new ResizeObserver(() => draw()).observe($('mapBox'));
+  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+  if (mq.addEventListener) mq.addEventListener('change', () => draw());
+  new MutationObserver(() => draw()).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => draw());
+
+  renderLog();
+  // Open on the demo so the page shows what it does; start a few seconds into it.
+  startDemo();
+  for (let i = 0; i < 31; i++) demoStep();
+})();
+</script>
+</body>
+</html>
