@@ -1,6 +1,6 @@
 /*
  * ===========================================================================
- *  Multi-Modal Sensor Fusion and UWB Based Localization Framework for
+ *  Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for
  *  High-Precision Real-Time Victim Detection in Structural Collapses
  *  Department of EEE, The Oxford College of Engineering, Bengaluru (VTU)
  * ---------------------------------------------------------------------------

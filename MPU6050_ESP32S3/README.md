@@ -1,6 +1,6 @@
 # MPU6050 IMU Module — Integration and Validation Guide (v2.1)
 
-**Project:** Multi-Modal Sensor Fusion and UWB Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
+**Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** MPU6050 6-axis IMU on ESP32-S3-WROOM-1-N16R8 (Phase 3: IMU integration)
 **Firmware:** `MPU6050_ESP32S3.ino`, a single file with no external libraries
 
@@ -30,7 +30,7 @@ As described in the Phase 2 architecture, the IMU covers *tapping and structural
 | IMU output | Meaning | Fusion Core use |
 |---|---|---|
 | `imu_movement_flag` | A victim **tapping pattern** (3 or more knocks) **or** a confirmed **slow body movement** | **+20** to the Life Probability Index (radar 40 + CO₂ 25 + IMU 20 = 85, which is at or above the 75 alert threshold) |
-| `structural_shift_flag` | The node's resting orientation changed by 5° or more (debris settling) | Rescuer safety alert and a UWB re-localisation trigger. **Not** a sign of life |
+| `structural_shift_flag` | The node's resting orientation changed by 5° or more (debris settling) | Rescuer safety alert and a Wi-Fi FTM re-localisation trigger. **Not** a sign of life |
 | `collapse_flag` | Free fall followed by impact (secondary collapse) | Rescuer safety alert. **Not** a sign of life |
 | `vibration_flag` | Continuous ambient vibration (machinery, drilling) | Knock detection is paused, to prevent false positives |
 
@@ -247,7 +247,7 @@ Compiled with `arduino-cli --warnings all`, board `esp32:esp32:esp32s3`, Flash 1
 1. **Dull, low-pitched knocks.** A knock with most of its energy below 62 Hz (thick timber, soft ground) is treated as footstep-like and rejected. This is the price of footstep immunity. See `TAP_MIN_HF_RATIO` in Section 8.
 2. **Very fast knocks on a ringing surface.** When a surface rings for about 50 ms and is knocked 8 times per second, the knocks physically overlap (2/5 detected). At 6/s or slower, or on less resonant surfaces, every run passes.
 3. **Perfectly even knocking.** 3–5 knocks with machine-like regularity (every gap within 3 % and every knock within 15 % of the same strength) are confirmed only when the sequence ends, 2 s after the last knock. Six or more such knocks are treated as a machine. Normal human knocking varies far more than this.
-4. **Who is knocking.** The IMU cannot tell a victim's knocks from a rescuer knocking or stamping near the node. The Fusion Core resolves this with the radar and CO₂ evidence and the UWB position.
+4. **Who is knocking.** The IMU cannot tell a victim's knocks from a rescuer knocking or stamping near the node. The Fusion Core resolves this with the radar and CO₂ evidence and the Wi-Fi FTM position.
 5. **Body movement that does not return.** A movement that leaves a lasting tilt of more than half its peak looks exactly like settling debris, so it is not counted.
 6. **Simulation is not hardware.** The simulation checks the logic against modelled physics. The hardware tests S1–S8 are the acceptance evidence.
 

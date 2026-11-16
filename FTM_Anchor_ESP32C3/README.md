@@ -1,6 +1,6 @@
 # FTM Anchor — ESP32-C3 (v1.0)
 
-**Project:** Multi-Modal Sensor Fusion and UWB Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
+**Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the fixed anchors of the localization system. The VictimTag (`VictimTag_ESP32S3`) measures its distance to each anchor with Wi-Fi FTM and works out where it is. Any anchor on USB also passes the tag's reports to the laptop map.
 **Firmware:** `FTM_Anchor_ESP32C3.ino`, the same file on every anchor, no external libraries
 

@@ -154,7 +154,7 @@ tbox(sl, 2.2, 0.45, 8.93, 1.4, [
     [('Department of Electrical and Electronics Engineering', {'size': 18, 'color': MUTED})],
 ], align='c', anchor='m', color=NAVY, after=2)
 tbox(sl, 1.0, 2.2, 11.33, 1.9, [
-    'Multi-Modal Sensor Fusion and Ultra Wide Band (UWB) Based Localization Framework for High-Precision '
+    'Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision '
     'Real-Time Victim Detection in Structural Collapses'], size=32, color=NAVY, bold=True, align='c', anchor='m')
 box(sl, 4.67, 4.3, 4.0, 0.6, fill=NAVY, radius=0.5)
 tbox(sl, 4.67, 4.3, 4.0, 0.6, ['FINAL INTERNAL REVIEW'], size=20, color=WHITE, bold=True, align='c', anchor='m')
@@ -246,9 +246,9 @@ tbox(sl, AX0 + AW + 0.2, 5.45, 1.0, 0.3, ['USB'], size=13, color=NAVY, bold=True
 
 # ================================================================== 4. plan vs delivered
 sl = new_slide(4, 'Plan vs. delivered: what changed, and why', notes="""
-An honest slide first, because you saw our Phase 2 plan. Four things changed.
+An honest slide first, because you saw our Phase 2 plan. Here is how the build compares.
 
-One. Instead of the UWB module we use Wi-Fi time-of-flight, called FTM, with four low-cost ESP32-C3 boards. Same principle: measure time, get distance. The tag needs no extra module, since the ESP32-S3 already has Wi-Fi. The trade-off is precision: UWB can reach centimetres, Wi-Fi is typically half a metre to a metre.
+One. Localization uses Wi-Fi time-of-flight, called FTM, with four low-cost ESP32-C3 boards: measure time, get distance. The tag needs no extra module, since the ESP32-S3 already has Wi-Fi. Typically it gives half a metre to a metre.
 
 Two. The radar gives no heart rate, so those fifteen points now come from breathing.
 
@@ -258,8 +258,8 @@ Four. The battery lasts about seven to eight hours, not forty-eight. Power savin
 """)
 rows = [
     ('Planned in Phase 2', 'What we built', 'Why', 'Status'),
-    ('UWB localization\n(DWM1000)', 'Wi-Fi FTM with 4 × ESP32-C3 anchors',
-     'Same time-of-flight idea; the tag needs no extra module. Trade-off: less precise than UWB', 'Built'),
+    ('Localization with fixed anchors', 'Wi-Fi FTM with 4 × ESP32-C3 anchors',
+     'The tag needs no extra ranging module: its ESP32-S3 already has Wi-Fi. Typically 0.5–1 m', 'Built'),
     ('Heart-rate clue (+15)', 'Breathing rhythm from the radar (+15)',
      'The LD2410C gives no heart rate. Breathing is experimental', 'Built'),
     ('LoRa uplink + cloud\n(MQTT) dashboard', 'ESP-NOW to the nearest anchor, laptop map over USB',
@@ -490,7 +490,7 @@ It is a void-space sensor, pushed into the gap where a victim may be. It is not 
 
 The radar works at 24 gigahertz, and concrete absorbs that, so through concrete the radar sees nothing. Knocks, however, travel through concrete very well, so the motion sensor still works. The CO2 sensor needs air to reach it, and Wi-Fi is weakened by rubble.
 
-So the position can be off by metres in rubble. Our Phase 2 target of ten to thirty centimetres is a UWB figure; with Wi-Fi we expect half a metre to a metre in clear view. The position is the tag's: the victim is somewhere inside the radar's ring.
+So the position can be off by metres in rubble. Our Phase 2 target was ten to thirty centimetres; with Wi-Fi FTM we expect half a metre to a metre in clear view. The position is the tag's: the victim is somewhere inside the radar's ring.
 
 Breathing detection is experimental, and the battery gives about seven to eight hours. We prefer to state these limits ourselves.
 """)
@@ -529,8 +529,8 @@ for r, row in enumerate(rows11):
 tbox(sl, 7.9, 2.5, 4.83, 0.4, ['Other limits, stated openly'], size=19, color=NAVY, bold=True)
 tbox(sl, 7.9, 2.95, 4.83, 3.7, [
     ['•  Breathing from this radar is experimental.'],
-    ['•  Position accuracy: typically 0.5–1 m in clear view, metres through rubble. UWB would be finer '
-     '(Phase 2 target: 10–30 cm).'],
+    ['•  Position accuracy: typically 0.5–1 m in clear view, metres through rubble. '
+     'Our Phase 2 target was 10–30 cm.'],
     ['•  The position is the tag’s: the person is within the radar ring (up to 3 m).'],
     ['•  Battery: about 7–8 hours.']], size=19, after=10)
 

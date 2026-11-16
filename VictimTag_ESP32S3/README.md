@@ -1,6 +1,6 @@
 # Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.1)
 
-**Project:** Multi-Modal Sensor Fusion and UWB Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
+**Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the tag node of Phase 3: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3-WROOM-1-N16R8, fused into the Life Probability Index (LPI), and located on the floor plan by Wi-Fi FTM ranging to ESP32-C3 anchors (section 10)
 **Firmware:** `VictimTag_ESP32S3.ino`, a single file with no external libraries
 
@@ -348,7 +348,7 @@ After any change, run `simulation/run_tag_tests.sh` (Linux/WSL with g++) to conf
 
 The tag measures its distance to each ESP32-C3 anchor with **Wi-Fi FTM** (IEEE 802.11mc Fine Timing Measurement: the round-trip time of Wi-Fi frames, without joining a network). From 3 or more anchors at known positions it works out its **x, y position on the floor**. Every 2 s it broadcasts the position with the LPI, the alert and the sensor flags by **ESP-NOW**. Any anchor plugged into a laptop prints them for the live map.
 
-FTM takes the place of the DWM1000 UWB of the original plan. The principle is the same (time-of-flight ranges to fixed anchors), built from ESP32 Wi-Fi alone.
+FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi: there is no extra ranging module on the tag.
 
 ```
  4 × ESP32-C3 anchors (FTM_Anchor_ESP32C3)
