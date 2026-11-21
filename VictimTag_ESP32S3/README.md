@@ -250,10 +250,10 @@ Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>`
 
 | ESP32 Arduino core | Result | Warnings | Flash | RAM |
 |---|---|---|---|---|
-| 2.0.9 | OK | 0 | 799,773 bytes (61 %) | 73,756 bytes |
-| 2.0.9, USB CDC On Boot | OK | 0 | 802,965 bytes (61 %) | 73,868 bytes |
-| 3.3.12 | OK | 0 | 1,006,813 bytes (76 %) | 76,184 bytes |
-| 3.3.12, USB CDC On Boot | OK | 0 | 1,011,089 bytes (77 %) | 76,376 bytes |
+| 2.0.9 | OK | 0 | 806,517 bytes (61 %) | 74,212 bytes |
+| 2.0.9, USB CDC On Boot | OK | 0 | 809,709 bytes (61 %) | 74,324 bytes |
+| 3.3.12 | OK | 0 | 1,012,285 bytes (77 %) | 76,656 bytes |
+| 3.3.12, USB CDC On Boot | OK | 0 | 1,016,553 bytes (77 %) | 76,848 bytes |
 
 Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB app partition still has room. `FTM_Anchor_ESP32C3` builds with 0 warnings as well (ESP32C3 Dev Module, USB CDC On Boot: 711,504 bytes on 2.0.9, 978,871 bytes on 3.3.12).
 
