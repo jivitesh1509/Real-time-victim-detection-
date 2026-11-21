@@ -349,6 +349,95 @@ static void testPacket() {
         "PKT  signed position and last anchor survive the copy", "round trip");
 }
 
+// 'k' calibration model: measured = a * true + b, fitted from 1-3 points.
+static void testCal() {
+  printf("\n=== Range calibration (k) ===\n");
+  char d[200];
+  {
+    float t[3] = {3.0f}, m[3] = {4.2f}, a, b, rms;
+    const bool ok = RangeCal::fit(t, m, 1, a, b, rms);
+    snprintf(d, sizeof d, "a %.3f, b %+.2f m, 4.20 m -> %.2f m", a, b, RangeCal::apply(4.2f, a, b));
+    check(ok && a == 1.0f && fabsf(b - 1.2f) < 1e-4f && fabsf(RangeCal::apply(4.2f, a, b) - 3.0f) < 1e-4f,
+          "CAL  one point = offset (same as v1.1)", d);
+  }
+  {
+    float t[3] = {1.5f, 5.0f}, m[3] = {1.05f * 1.5f + 0.9f, 1.05f * 5.0f + 0.9f}, a, b, rms;
+    const bool ok = RangeCal::fit(t, m, 2, a, b, rms);
+    const float back = RangeCal::apply(1.05f * 3.0f + 0.9f, a, b);
+    snprintf(d, sizeof d, "a %.3f, b %+.3f m, fit error %.3f m; a 3.00 m range -> %.3f m", a, b, rms, back);
+    check(ok && fabsf(a - 1.05f) < 1e-3f && fabsf(b - 0.9f) < 1e-3f && fabsf(back - 3.0f) < 1e-3f,
+          "CAL  two points recover a known scale and offset", d);
+  }
+  {
+    std::mt19937 rng(5);
+    std::normal_distribution<float> N(0.0f, 0.05f);
+    float t[3] = {1.5f, 3.0f, 5.0f}, m[3], a, b, rms;
+    for (int i = 0; i < 3; i++) m[i] = 1.03f * t[i] + 1.1f + N(rng);
+    const bool ok = RangeCal::fit(t, m, 3, a, b, rms);
+    float worst = 0.0f;
+    for (float x = 1.0f; x <= 6.01f; x += 0.5f) worst = std::max(worst, fabsf(RangeCal::apply(1.03f * x + 1.1f, a, b) - x));
+    snprintf(d, sizeof d, "a %.3f, b %+.2f m, fit error %.3f m; worst corrected error 1-6 m: %.3f m", a, b, rms, worst);
+    check(ok && worst < 0.1f, "CAL  three noisy points (5 cm noise) correct 1-6 m within 0.1 m", d);
+  }
+  {
+    float t[3] = {1.5f, 5.0f}, m[3] = {2.0f, 9.0f}, a, b, rms;
+    const bool ok = RangeCal::fit(t, m, 2, a, b, rms);
+    snprintf(d, sizeof d, "slope would be 2.0 -> a %.2f, b %+.2f m (mean offset)", a, b);
+    check(!ok && a == 1.0f && fabsf(b - 2.25f) < 1e-4f, "CAL  unbelievable slope -> offset only, reported", d);
+  }
+  {
+    float t[3] = {3.0f, 3.5f}, m[3] = {4.0f, 4.7f}, a, b, rms;
+    const bool ok = RangeCal::fit(t, m, 2, a, b, rms);
+    snprintf(d, sizeof d, "points 0.5 m apart -> a %.2f, b %+.2f m", a, b);
+    check(ok && a == 1.0f && fabsf(b - 1.1f) < 1e-4f, "CAL  points too close for a slope -> offset only", d);
+  }
+  {
+    float t[3], m[3];
+    uint8_t n = 0;
+    n = RangeCal::addPoint(t, m, n, 3.0f, 4.0f);
+    n = RangeCal::addPoint(t, m, n, 3.1f, 4.1f);          // same distance: replaces
+    const bool replaced = n == 1 && t[0] == 3.1f && m[0] == 4.1f;
+    n = RangeCal::addPoint(t, m, n, 1.5f, 2.4f);
+    n = RangeCal::addPoint(t, m, n, 5.0f, 6.1f);
+    n = RangeCal::addPoint(t, m, n, 4.6f, 5.7f);          // full: replaces the nearest (5.0)
+    const bool full = n == 3 && t[0] == 3.1f && t[1] == 1.5f && t[2] == 4.6f;
+    snprintf(d, sizeof d, "after 5 adds: %u points at %.1f, %.1f, %.1f m", (unsigned)n, t[0], t[1], t[2]);
+    check(replaced && full, "CAL  points: same distance replaces, a 4th replaces the nearest", d);
+  }
+  {
+    // 4 anchors with a typical ESP32 bias (offsets 0.8-2.0 m, scale 1.00-1.06):
+    // the position with and without a 3-point calibration of each anchor.
+    std::mt19937 rng(17);
+    std::normal_distribution<float> N(0.0f, 1.0f);
+    const float bias[4] = {1.2f, 0.8f, 2.0f, 1.5f}, scale[4] = {1.03f, 1.0f, 1.06f, 1.02f};
+    float ca[4], cb[4];
+    for (int k = 0; k < 4; k++) {
+      float t[3] = {1.5f, 3.0f, 5.0f}, m[3], rms;
+      for (int i = 0; i < 3; i++) m[i] = scale[k] * t[i] + bias[k] + 0.05f * N(rng);
+      RangeCal::fit(t, m, 3, ca[k], cb[k], rms);
+    }
+    std::vector<float> raw, cal;
+    for (float x = 0.5f; x <= 5.51f; x += 1.0f) {
+      for (float y = 0.5f; y <= 5.51f; y += 1.0f) {
+        LocRange r0[4], r1[4];
+        for (int k = 0; k < 4; k++) {
+          const float meas = scale[k] * hypotf(x - SQUARE[k].x, y - SQUARE[k].y) + bias[k] + 0.15f * N(rng);
+          r0[k] = {SQUARE[k].x, SQUARE[k].y, meas, 0.3f};
+          r1[k] = {SQUARE[k].x, SQUARE[k].y, RangeCal::apply(meas, ca[k], cb[k]), 0.3f};
+        }
+        LocFix f0, f1;
+        LocSolver::solve(r0, 4, f0);
+        LocSolver::solve(r1, 4, f1);
+        raw.push_back(hypotf(f0.x - x, f0.y - y));
+        cal.push_back(hypotf(f1.x - x, f1.y - y));
+      }
+    }
+    snprintf(d, sizeof d, "6 x 6 m room, 36 spots: uncalibrated mean %.2f m, calibrated mean %.2f m (95%% %.2f m)",
+             mean(raw), mean(cal), pct(cal, 0.95f));
+    check(mean(raw) > 0.8f && mean(cal) < 0.3f, "CAL  calibrating each anchor removes the FTM bias from the position", d);
+  }
+}
+
 int main() {
   testSsid();
   testFilter();
@@ -357,6 +446,7 @@ int main() {
   testPipeline();
   testTracker();
   testPacket();
+  testCal();
   printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

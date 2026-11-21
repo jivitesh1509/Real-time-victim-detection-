@@ -6,7 +6,7 @@
  * ---------------------------------------------------------------------------
  *  Module     : Victim-detection TAG - three-sensor fusion node with Wi-Fi
  *               FTM localization (Phase 3)
- *  Version    : 1.1
+ *  Version    : 1.2
  *  Controller : ESP32-S3-WROOM-1-N16R8
  *  IDE setup  : Board "ESP32S3 Dev Module", Flash Size "16MB (128Mb)",
  *               PSRAM "OPI PSRAM", Core Debug Level "None"
@@ -157,7 +157,7 @@ static const uint32_t FUSION_PASSERBY_MARGIN_MS = 120000UL; // a passer-by's bre
 
 // ---------- Localization: Wi-Fi FTM to the ESP32-C3 anchors (FTM_Anchor_ESP32C3) ----------
 static const bool     LOC_ENABLED            = true;     // false: no Wi-Fi, no position, no radio packet
-static const uint8_t  LOC_CHANNEL            = 1;        // the anchors' Wi-Fi channel ('ch' on each anchor)
+static const uint8_t  LOC_CHANNEL            = 1;        // default Wi-Fi channel; 'ch <n>' changes it (same on every anchor)
 static const char *const LOC_SSID_PREFIX     = "VTA";    // anchors are named VTA<n>_<x>_<y>_<h> (cm)
 static const uint32_t LOC_SCAN_MS            = 30000UL;  // look for anchors this often
 static const uint32_t LOC_RESCAN_MS          = 5000UL;   // ... this often while fewer than 3 are known
@@ -166,7 +166,7 @@ static const uint32_t LOC_ANCHOR_LOST_MS     = 95000UL;  // anchor missing from 
 static const uint8_t  FTM_FRAMES             = 16;       // frames per FTM measurement (16, 24, 32 or 64)
 static const uint16_t FTM_BURST_PERIOD       = 2;        // x 100 ms between bursts
 static const uint32_t FTM_TIMEOUT_MS         = 1500UL;   // no FTM report this long -> no answer
-static const float    LOC_TAG_HEIGHT_M       = 0.2f;     // tag antenna height above the floor
+static const float    LOC_TAG_HEIGHT_M       = 0.2f;     // default tag antenna height above the floor; 'th <m>' changes it
 static const uint8_t  LOC_RANGE_WINDOW       = 5;        // median of the last ranges to each anchor
 static const uint32_t LOC_RANGE_MAX_AGE_MS   = 10000UL;  // older ranges are not used
 static const float    LOC_OUTLIER_M          = 1.5f;     // an anchor this much too far is left out (blocked path)
@@ -1813,14 +1813,16 @@ enum TagEventType : uint8_t {
   TEV_ALERT_ON,                      // count = LPI, v1 = component bit mask, v2 = radar distance m
   TEV_ALERT_OFF,                     // v1 = seconds the alert was active; reason TR_NONE = LPI low, TR_HANDLED
   TEV_FUSION_IGNORED,                // reason, v1 per reason
-  TEV_LOC_READY,                     // Wi-Fi started for ranging, count = channel
+  TEV_LOC_READY,                     // Wi-Fi started for ranging, count = channel, v1 = calibrated anchors
   TEV_LOC_WIFI_FAIL,                 // Wi-Fi or ESP-NOW could not start
   TEV_LOC_ANCHORS,                   // anchors found changed: count = now, v1 = before
   TEV_LOC_DUPLICATE,                 // two anchors share a number: count = id
   TEV_LOC_FIX_ON,                    // position found: v1 = x m, v2 = y m, v3 = +/- m, count = anchors used
   TEV_LOC_FIX_LOST,                  // no position for LOC_FIX_MAX_AGE_MS; count = 1: tag being moved
   TEV_LOC_OUTLIER,                   // anchor left out (blocked path): count = id, v1 = its residual m
-  TEV_LOC_CAL_DONE,                  // count = anchor id (0 = all cleared), v1 = offset m, v2 = measured m, v3 = samples
+  TEV_LOC_CAL_DONE,                  // calibration point saved: count = anchor id, v1 = measured m, v2 = true m, v3 = points
+  TEV_LOC_CAL_MODEL,                 // count = id | points << 8 | 0x1000 if the slope was dropped; v1 = a, v2 = b m, v3 = fit error m
+  TEV_LOC_CAL_CLEARED,               // count = anchor id, 0 = all
   TEV_LOC_CAL_FAILED                 // count = anchor id, v1 = ranges obtained
 };
 
@@ -3391,6 +3393,9 @@ private:
 static const uint8_t LOC_MAX_ANCHOR_ID = 9;    // anchors 1-9
 static const uint8_t LOC_MAX_ANCHORS   = 6;    // used at once (and carried in the radio packet)
 static const float   LOC_LINE_M        = 0.3f; // anchors closer than this to one straight line: mirror ambiguity
+static const uint8_t LOC_CAL_POINTS    = 3;    // calibration distances kept per anchor
+static const float   LOC_CAL_SPAN_M    = 1.0f; // points must span this much for a slope to be fitted
+static const float   LOC_CAL_SAME_M    = 0.3f; // a new point this close to an old one replaces it
 
 static_assert(LOC_RANGE_WINDOW >= 1 && LOC_RANGE_WINDOW <= 15, "LOC_RANGE_WINDOW must be 1-15");
 
@@ -3475,6 +3480,73 @@ private:
 
   float   buf_[LOC_RANGE_WINDOW] = {};
   uint8_t count_ = 0, head_ = 0;
+};
+
+// ESP32 FTM ranges carry a bias of up to a few metres (and sometimes a small
+// scale error) that differs per anchor. 'k' measures it at 1-3 tape-measured
+// distances and fits  measured = a * true + b.
+struct RangeCal {
+  // One point, or points closer together than LOC_CAL_SPAN_M: offset only
+  // (a = 1). A slope outside 0.8-1.25 is not believed: offset only, and false
+  // is returned. rms = fit error of the points (m).
+  static bool fit(const float *truth, const float *meas, uint8_t n, float &a, float &b, float &rms) {
+    a = 1.0f;
+    b = 0.0f;
+    rms = 0.0f;
+    if (n == 0) return true;
+    float mt = 0.0f, mm = 0.0f, tmin = truth[0], tmax = truth[0];
+    for (uint8_t i = 0; i < n; i++) {
+      mt += truth[i];
+      mm += meas[i];
+      if (truth[i] < tmin) tmin = truth[i];
+      if (truth[i] > tmax) tmax = truth[i];
+    }
+    mt /= n;
+    mm /= n;
+    bool slopeOk = true;
+    if (n >= 2 && tmax - tmin >= LOC_CAL_SPAN_M) {
+      double sxx = 0.0, sxy = 0.0;
+      for (uint8_t i = 0; i < n; i++) {
+        const double dx = truth[i] - mt;
+        sxx += dx * dx;
+        sxy += dx * (meas[i] - mm);
+      }
+      const float slope = sxx > 1e-9 ? (float)(sxy / sxx) : 1.0f;
+      if (slope >= 0.8f && slope <= 1.25f) a = slope;
+      else slopeOk = false;
+    }
+    b = mm - a * mt;
+    double s = 0.0;
+    for (uint8_t i = 0; i < n; i++) {
+      const double e = meas[i] - (a * truth[i] + b);
+      s += e * e;
+    }
+    rms = (float)sqrt(s / n);
+    return slopeOk;
+  }
+  // The true range for a measured one.
+  static float apply(float meas, float a, float b) { return (meas - b) / (a > 0.5f ? a : 1.0f); }
+  // Adds a point (true t, measured m) and returns the new count: replaces a
+  // point within LOC_CAL_SAME_M of t, else appends, else replaces the nearest.
+  static uint8_t addPoint(float *truth, float *meas, uint8_t n, float t, float m) {
+    int near = -1;
+    float best = 0.0f;
+    for (uint8_t i = 0; i < n; i++) {
+      const float d = fabsf(truth[i] - t);
+      if (near < 0 || d < best) {
+        near = i;
+        best = d;
+      }
+    }
+    if (near >= 0 && (best <= LOC_CAL_SAME_M || n >= LOC_CAL_POINTS)) {
+      truth[near] = t;
+      meas[near] = m;
+      return n;
+    }
+    truth[n] = t;
+    meas[n] = m;
+    return (uint8_t)(n + 1);
+  }
 };
 
 struct LocRange {
@@ -3967,6 +4039,15 @@ struct AnchorView {                   // copy shown in reports and sent by radio
   bool     fresh, used, outlier;
   uint32_t ok, failed;
   uint8_t  lastStatus;
+  uint8_t  calN;                      // calibration points (0 = none, or an old v1.1 offset when calB != 0)
+  float    calA, calB;                // measured = calA * true + calB
+};
+
+struct AnchorCal {                    // 'k' calibration of one anchor, kept in flash (vtag-loc / k<id>)
+  uint8_t n;                          // points
+  float   truth[LOC_CAL_POINTS], meas[LOC_CAL_POINTS];
+  float   a, b, rms;                  // measured = a * true + b
+  bool    slopeDropped, legacy;       // legacy: one offset saved by v1.1, no points
 };
 
 struct LocSnapshot {
@@ -4129,7 +4210,10 @@ static portMUX_TYPE      g_locMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t g_ftmDone = nullptr;    // given by the FTM report event
 static volatile uint8_t  g_calAnchor = 0;        // 'k': anchor to calibrate (0 = none)
 static volatile float    g_calMetres = 0.0f;     // ... at this tape-measured distance
-static volatile bool     g_calClear = false;     // 'k clear'
+static volatile uint8_t  g_calClearId = 0;       // 'k clear [n]': anchor to clear, 255 = all, 0 = none
+static AnchorCal         g_cal[LOC_MAX_ANCHOR_ID + 1];   // written by the localization task under g_locMux
+static uint8_t           g_locChannel = LOC_CHANNEL;     // 'ch': from flash, else LOC_CHANNEL
+static volatile float    g_tagHeightM = LOC_TAG_HEIGHT_M; // 'th': from flash, else LOC_TAG_HEIGHT_M
 static bool              g_locDetail = false;    // 'l': per-anchor lines in the report
 static char              g_cmdBuf[24];
 static uint8_t           g_cmdLen = 0;
@@ -5059,7 +5143,6 @@ struct FtmResult {                    // one measurement, as the Wi-Fi event rep
 };
 
 static FtmResult g_ftmResult;
-static float     g_locOffsets[LOC_MAX_ANCHOR_ID + 1];   // m, per anchor ('k' calibration)
 
 // Runs in the Wi-Fi event task.
 static void onFtmReport(arduino_event_t *event) {
@@ -5096,21 +5179,21 @@ static bool locRadioStart() {
   if (!WiFi.mode(WIFI_STA)) return false;
   WiFi.disconnect();
   WiFi.setSleep(false);               // no power save: FTM and ESP-NOW answer at once
-  if (esp_wifi_set_channel(LOC_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
+  if (esp_wifi_set_channel(g_locChannel, WIFI_SECOND_CHAN_NONE) != ESP_OK) return false;
   if (esp_now_init() != ESP_OK) return false;
   esp_now_peer_info_t peer;
   memset(&peer, 0, sizeof(peer));
   memcpy(peer.peer_addr, BROADCAST_MAC, 6);
-  peer.channel = LOC_CHANNEL;
+  peer.channel = g_locChannel;
   peer.ifidx = WIFI_IF_STA;
   peer.encrypt = false;
   return esp_now_add_peer(&peer) == ESP_OK;
 }
 
-// Finds the anchors on LOC_CHANNEL from their Wi-Fi names.
+// Finds the anchors on the channel from their Wi-Fi names.
 static void locScan(AnchorTrack *tracks, uint8_t &known) {
   const uint32_t now = millis();
-  const int n = WiFi.scanNetworks(false, false, false, LOC_SCAN_DWELL_MS, LOC_CHANNEL);
+  const int n = WiFi.scanNetworks(false, false, false, LOC_SCAN_DWELL_MS, g_locChannel);
   bool seen[LOC_MAX_ANCHOR_ID + 1] = {};
   for (int i = 0; i < n; i++) {
     AnchorInfo info;
@@ -5153,7 +5236,7 @@ static void locScan(AnchorTrack *tracks, uint8_t &known) {
 // One FTM measurement: the straight-line range in metres, before calibration.
 static bool locMeasure(AnchorTrack &t, float &rangeM) {
   xSemaphoreTake(g_ftmDone, 0);       // drop a report that came in late
-  if (!WiFi.initiateFTM(FTM_FRAMES, FTM_BURST_PERIOD, LOC_CHANNEL, t.mac)) {
+  if (!WiFi.initiateFTM(FTM_FRAMES, FTM_BURST_PERIOD, g_locChannel, t.mac)) {
     t.lastStatus = FTM_NO_ANSWER;
     vTaskDelay(pdMS_TO_TICKS(100));
     return false;
@@ -5175,32 +5258,99 @@ static bool locMeasure(AnchorTrack &t, float &rangeM) {
   return true;
 }
 
-static void locLoadOffsets() {
+struct CalBlob {                      // what is stored per anchor
+  uint8_t n;
+  float   truth[LOC_CAL_POINTS], meas[LOC_CAL_POINTS];
+};
+
+static void calKey(char *key, size_t size, const char *prefix, uint8_t id) {
+  snprintf(key, size, "%s%u", prefix, (unsigned)id);
+}
+
+// Copies a model into g_cal under the lock (the report reads it from the loop).
+static void calStore(uint8_t id, const AnchorCal &c) {
+  portENTER_CRITICAL(&g_locMux);
+  g_cal[id] = c;
+  portEXIT_CRITICAL(&g_locMux);
+}
+
+static void calRead(uint8_t id, AnchorCal &c) {
+  portENTER_CRITICAL(&g_locMux);
+  c = g_cal[id];
+  portEXIT_CRITICAL(&g_locMux);
+}
+
+static void calReset(AnchorCal &c) {
+  memset(&c, 0, sizeof(c));
+  c.a = 1.0f;
+}
+
+// Loads every anchor's calibration points from flash and fits the models. An
+// offset saved by v1.1 ("off<id>") is used as an offset-only model.
+static uint8_t locLoadCal() {
   Preferences prefs;
   prefs.begin("vtag-loc", true);
-  for (uint8_t id = 1; id <= LOC_MAX_ANCHOR_ID; id++) {
-    char key[6];
-    snprintf(key, sizeof(key), "off%u", (unsigned)id);
-    g_locOffsets[id] = prefs.getFloat(key, 0.0f);
+  uint8_t calibrated = 0;
+  for (uint8_t id = 0; id <= LOC_MAX_ANCHOR_ID; id++) {
+    AnchorCal c;
+    calReset(c);
+    if (id > 0) {
+      char key[8];
+      CalBlob blob;
+      calKey(key, sizeof(key), "k", id);
+      if (prefs.getBytesLength(key) == sizeof(blob) && prefs.getBytes(key, &blob, sizeof(blob)) == sizeof(blob) &&
+          blob.n >= 1 && blob.n <= LOC_CAL_POINTS) {
+        c.n = blob.n;
+        for (uint8_t i = 0; i < c.n; i++) {
+          c.truth[i] = blob.truth[i];
+          c.meas[i] = blob.meas[i];
+        }
+        c.slopeDropped = !RangeCal::fit(c.truth, c.meas, c.n, c.a, c.b, c.rms);
+      } else {
+        calKey(key, sizeof(key), "off", id);
+        const float off = prefs.getFloat(key, NAN);
+        if (!isnan(off)) {
+          c.b = off;
+          c.legacy = true;
+        }
+      }
+      if (c.n > 0 || c.legacy) calibrated++;
+    }
+    calStore(id, c);
   }
   prefs.end();
+  return calibrated;
+}
+
+// 'k clear [n]': forgets one anchor's calibration, or all of them.
+static void locClearCal(AnchorTrack *tracks, uint8_t which) {
+  Preferences prefs;
+  prefs.begin("vtag-loc", false);
+  for (uint8_t id = 1; id <= LOC_MAX_ANCHOR_ID; id++) {
+    if (which != 255 && which != id) continue;
+    char key[8];
+    calKey(key, sizeof(key), "k", id);
+    prefs.remove(key);
+    calKey(key, sizeof(key), "off", id);
+    prefs.remove(key);
+    AnchorCal c;
+    calReset(c);
+    calStore(id, c);
+    tracks[id].filter.reset();
+  }
+  prefs.end();
+  postTagEvent(TEV_LOC_CAL_CLEARED, millis(), which == 255 ? 0 : which, 0.0f, 0.0f);
 }
 
 // 'k <id> <m>': with the tag still, in line of sight, at a tape-measured
-// distance from the anchor, the median of LOC_CAL_SAMPLES ranges minus that
-// distance becomes the anchor's offset (stored in flash).
+// straight-line distance from the anchor, the median of LOC_CAL_SAMPLES
+// ranges becomes one calibration point (up to LOC_CAL_POINTS per anchor, at
+// different distances); the anchor's model is refitted and saved in flash.
 static void locCalibrate(AnchorTrack *tracks) {
-  Preferences prefs;
-  if (g_calClear) {
-    g_calClear = false;
-    prefs.begin("vtag-loc", false);
-    prefs.clear();
-    prefs.end();
-    for (uint8_t id = 0; id <= LOC_MAX_ANCHOR_ID; id++) {
-      g_locOffsets[id] = 0.0f;
-      tracks[id].filter.reset();
-    }
-    postTagEvent(TEV_LOC_CAL_DONE, millis(), 0, 0.0f, 0.0f);
+  if (g_calClearId != 0) {
+    const uint8_t which = g_calClearId;
+    g_calClearId = 0;
+    locClearCal(tracks, which);
     return;
   }
   const uint8_t id = g_calAnchor;
@@ -5231,15 +5381,35 @@ static void locCalibrate(AnchorTrack *tracks) {
     v[j + 1] = key;
   }
   const float med = (got & 1) ? v[got / 2] : 0.5f * (v[got / 2 - 1] + v[got / 2]);
-  g_locOffsets[id] = med - truth;
-  char key[6];
-  snprintf(key, sizeof(key), "off%u", (unsigned)id);
+  AnchorCal c;
+  calRead(id, c);
+  Preferences prefs;
   prefs.begin("vtag-loc", false);
-  prefs.putFloat(key, g_locOffsets[id]);
+  char key[8];
+  if (c.legacy) {                       // an old v1.1 offset: start again with points
+    calKey(key, sizeof(key), "off", id);
+    prefs.remove(key);
+    calReset(c);
+  }
+  c.n = RangeCal::addPoint(c.truth, c.meas, c.n, truth, med);
+  c.slopeDropped = !RangeCal::fit(c.truth, c.meas, c.n, c.a, c.b, c.rms);
+  CalBlob blob;
+  memset(&blob, 0, sizeof(blob));
+  blob.n = c.n;
+  for (uint8_t i = 0; i < c.n; i++) {
+    blob.truth[i] = c.truth[i];
+    blob.meas[i] = c.meas[i];
+  }
+  calKey(key, sizeof(key), "k", id);
+  prefs.putBytes(key, &blob, sizeof(blob));
   prefs.end();
+  calStore(id, c);
   t.filter.reset();
-  const TagEvent ev = {TEV_LOC_CAL_DONE, TR_NONE, millis(), id, g_locOffsets[id], med, (float)got};
-  xQueueSend(g_tagEvents, &ev, 0);
+  const TagEvent done = {TEV_LOC_CAL_DONE, TR_NONE, millis(), id, med, truth, (float)c.n};
+  xQueueSend(g_tagEvents, &done, 0);
+  const uint32_t info = id | ((uint32_t)c.n << 8) | (c.slopeDropped ? 0x1000UL : 0UL);
+  const TagEvent model = {TEV_LOC_CAL_MODEL, TR_NONE, millis(), info, c.a, c.b, c.rms};
+  xQueueSend(g_tagEvents, &model, 0);
 }
 
 static void sendRadioPacket(LocSnapshot &ls) {
@@ -5312,8 +5482,8 @@ static void locTask(void *param) {
     vTaskDelete(nullptr);
     return;
   }
-  locLoadOffsets();
-  postTagEvent(TEV_LOC_READY, millis(), LOC_CHANNEL, 0.0f, 0.0f);
+  const uint8_t calibrated = locLoadCal();
+  postTagEvent(TEV_LOC_READY, millis(), g_locChannel, calibrated, 0.0f);
   ls.state = LOC_NO_ANCHORS;
   publishLocSnapshot(ls);
   LocTracker tracker;
@@ -5322,7 +5492,7 @@ static void locTask(void *param) {
   bool scanned = false, fixShown = false;
   int8_t lastOutlierId = 0;
   for (;;) {
-    if (g_calAnchor != 0 || g_calClear) locCalibrate(tracks);
+    if (g_calAnchor != 0 || g_calClearId != 0) locCalibrate(tracks);
     uint32_t now = millis();
     if (!scanned || Elapsed::ms(now, lastScanMs) >= LOC_SCAN_MS ||
         (known < 3 && Elapsed::ms(now, lastScanMs) >= LOC_RESCAN_MS)) {
@@ -5341,7 +5511,7 @@ static void locTask(void *param) {
       AnchorTrack &t = tracks[id];
       float m;
       if (locMeasure(t, m)) {
-        float r = m - g_locOffsets[id];
+        float r = RangeCal::apply(m, g_cal[id].a, g_cal[id].b);
         t.filter.add(r > 0.0f ? r : 0.0f);
         t.rangeMs = millis();
         t.ok++;
@@ -5371,7 +5541,7 @@ static void locTask(void *param) {
       const float s = t.filter.spread();
       in[n].x = t.info.x;
       in[n].y = t.info.y;
-      in[n].r = LocSolver::horizontalRange(t.filter.median(), t.info.z - LOC_TAG_HEIGHT_M);
+      in[n].r = LocSolver::horizontalRange(t.filter.median(), t.info.z - g_tagHeightM);
       in[n].sigma = s > LOC_MIN_ERR_M ? s : LOC_MIN_ERR_M;
       ids[n++] = a;
     }
@@ -5415,7 +5585,10 @@ static void locTask(void *param) {
       v.rssi = t.ftmRssi != 0 ? t.ftmRssi : t.scanRssi;
       v.fresh = t.filter.count() > 0 && t.rangeMs != 0 && Elapsed::ms(now, t.rangeMs) <= LOC_RANGE_MAX_AGE_MS;
       v.rangeM = v.fresh ? t.filter.median() : 0.0f;
-      v.floorM = v.fresh ? LocSolver::horizontalRange(v.rangeM, t.info.z - LOC_TAG_HEIGHT_M) : 0.0f;
+      v.floorM = v.fresh ? LocSolver::horizontalRange(v.rangeM, t.info.z - g_tagHeightM) : 0.0f;
+      v.calN = g_cal[a].n;
+      v.calA = g_cal[a].a;
+      v.calB = g_cal[a].b;
       v.used = t.used;
       v.outlier = t.outlier;
       v.ok = t.ok;
@@ -6023,6 +6196,12 @@ static void printTagEvent(const TagEvent &ev) {
     case TEV_LOC_READY:
       Serial.printf("[LOC] Wi-Fi ready for FTM ranging on channel %lu - looking for anchors named %s<n>_x_y_h\n",
                     (unsigned long)ev.count, LOC_SSID_PREFIX);
+      if (ev.value1 < 0.5f) {
+        Serial.println("[LOC] No anchor is calibrated yet: put the tag 3.00 m from an anchor, in clear view, and type "
+                       "'k <anchor> 3.00'");
+      } else {
+        Serial.printf("[LOC] Calibration loaded for %.0f anchor(s) - type 'k list' to see it\n", ev.value1);
+      }
       break;
     case TEV_LOC_WIFI_FAIL:
       Serial.println("[LOC] Wi-Fi / ESP-NOW did not start - localization off; detection keeps running");
@@ -6030,7 +6209,7 @@ static void printTagEvent(const TagEvent &ev) {
     case TEV_LOC_ANCHORS:
       if (ev.count == 0) {
         Serial.printf("[LOC] No anchors found on channel %u - check that they are powered and set up "
-                      "(id + pos), on the same channel\n", (unsigned)LOC_CHANNEL);
+                      "(id + pos), on the same channel\n", (unsigned)g_locChannel);
       } else {
         Serial.printf("[LOC] Anchors found: %lu (was %.0f)%s\n", (unsigned long)ev.count, ev.value1,
                       ev.count < 3 ? " - 3 are needed for a position" : "");
@@ -6053,12 +6232,33 @@ static void printTagEvent(const TagEvent &ev) {
                     (unsigned long)ev.count, ev.value1);
       break;
     case TEV_LOC_CAL_DONE:
-      if (ev.count == 0) {
-        Serial.println("[LOC] Calibration offsets cleared");
+      Serial.printf("[LOC] A%lu calibration point %.0f of %u saved: the tag measured %.2f m at a true %.2f m\n",
+                    (unsigned long)ev.count, ev.value3, (unsigned)LOC_CAL_POINTS, ev.value1, ev.value2);
+      break;
+    case TEV_LOC_CAL_MODEL: {
+      const unsigned id = ev.count & 0xFFu, points = (ev.count >> 8) & 0x0Fu;
+      if (points <= 1 || (ev.value1 == 1.0f && !(ev.count & 0x1000u))) {
+        Serial.printf("[LOC] A%u correction: offset %+.2f m", id, ev.value2);
+        if (points <= 1) Serial.print(" - add points at other distances (e.g. 1.5 m and 5 m) for a better fit");
+        else if (ev.count & 0x1000u) Serial.printf(" (fit error %.2f m)", ev.value3);
+        else Serial.printf(" (fit error %.2f m; the points are too close together for a slope)", ev.value3);
+        Serial.println();
       } else {
-        Serial.printf("[LOC] Anchor A%lu calibrated: measured %.2f m, offset %+.2f m (from %.0f ranges), saved\n",
-                      (unsigned long)ev.count, ev.value2, ev.value1, ev.value3);
+        Serial.printf("[LOC] A%u correction: measured = %.3f x true %+.2f m, fit error %.2f m, from %u points\n", id,
+                      ev.value1, ev.value2, ev.value3, points);
       }
+      if (ev.count & 0x1000u) {
+        Serial.printf("[LOC] A%u: the points did not give a believable slope, so only an offset is used - check the "
+                      "tape distances and that nothing blocked the anchor\n", id);
+      } else if (ev.value3 > 0.3f) {
+        Serial.printf("[LOC] A%u: fit error above 0.3 m - redo the point that looks wrong (same distance replaces it)\n",
+                      id);
+      }
+      break;
+    }
+    case TEV_LOC_CAL_CLEARED:
+      if (ev.count == 0) Serial.println("[LOC] All anchor calibrations cleared");
+      else Serial.printf("[LOC] Calibration of A%lu cleared\n", (unsigned long)ev.count);
       break;
     case TEV_LOC_CAL_FAILED:
       if (ev.value1 > 0.5f) {
@@ -6197,7 +6397,7 @@ static void printReport(uint32_t now) {
       Serial.println("LOCATION: Wi-Fi did not start - localization off");
       break;
     case LOC_NO_ANCHORS:
-      Serial.printf("LOCATION: no anchors found on channel %u yet (looking every %.0f s)\n", (unsigned)LOC_CHANNEL,
+      Serial.printf("LOCATION: no anchors found on channel %u yet (looking every %.0f s)\n", (unsigned)g_locChannel,
                     LOC_RESCAN_MS / 1000.0f);
       break;
     case LOC_SEARCHING:
@@ -6218,12 +6418,16 @@ static void printReport(uint32_t now) {
       Serial.printf("  A%u at (%.2f, %.2f) h %.2f m : ", (unsigned)a.id, a.x, a.y, a.z);
       if (a.fresh) Serial.printf("%.2f m", a.rangeM);
       else Serial.printf("no range (%s)", ftmStatusText(a.lastStatus));
-      Serial.printf(" | %d dBm | ok %lu, failed %lu | offset %+.2f m%s\n", (int)a.rssi, (unsigned long)a.ok,
-                    (unsigned long)a.failed, g_locOffsets[a.id], a.outlier ? " | LEFT OUT (blocked path)" :
-                    (a.used ? " | used" : ""));
+      Serial.printf(" | %d dBm | ok %lu, failed %lu", (int)a.rssi, (unsigned long)a.ok, (unsigned long)a.failed);
+      if (a.calN >= 2 && a.calA != 1.0f) Serial.printf(" | cal x%.3f %+.2f m", a.calA, a.calB);
+      else if (a.calN >= 1) Serial.printf(" | cal %+.2f m", a.calB);
+      else if (a.calB != 0.0f) Serial.printf(" | cal %+.2f m (old)", a.calB);
+      else Serial.print(" | NOT CALIBRATED");
+      Serial.println(a.outlier ? " | LEFT OUT (blocked path)" : (a.used ? " | used" : ""));
     }
-    Serial.printf("  radio packets sent %lu, failed %lu | scans %lu\n", (unsigned long)ls.radioSent,
-                  (unsigned long)ls.radioFailed, (unsigned long)ls.scans);
+    Serial.printf("  radio packets sent %lu, failed %lu | scans %lu | channel %u | tag antenna %.2f m high\n",
+                  (unsigned long)ls.radioSent, (unsigned long)ls.radioFailed, (unsigned long)ls.scans,
+                  (unsigned)g_locChannel, (float)g_tagHeightM);
   }
 
   if (g_gateView && radarOk && r.engineering) {
@@ -6442,8 +6646,12 @@ static void printHelp() {
   Serial.println("  a : Arm now (skip the rescuer hold-off - bench tests only)");
   Serial.println("  g : Show / hide the radar gate energies in each report");
   Serial.println("  l : Show / hide each anchor's range in each report");
-  Serial.println("  k <n> <m> : Calibrate anchor n: tag still, in line of sight, <m> metres from it (tape-measured)");
-  Serial.println("  k clear : Clear the anchor calibrations");
+  Serial.println("  k <n> <m> : Calibrate anchor n: tag still, in clear view, <m> metres from it (tape-measured);");
+  Serial.println("              repeat at 2-3 distances (e.g. 1.5, 3, 5 m) for the best fit");
+  Serial.println("  k list : Show each anchor's calibration");
+  Serial.println("  k clear [n] : Clear the calibration of anchor n, or of all anchors");
+  Serial.println("  th <m> : Tag antenna height above the floor (saved), e.g. 'th 0.8' on a table");
+  Serial.println("  ch <n> : Wi-Fi channel of the anchors (saved; the tag restarts)");
   Serial.println("  c : Recalibrate the IMU (keep the tag still)");
   Serial.println("  r : Re-configure the radar");
   Serial.println("  x : Abort the running test");
@@ -6454,7 +6662,7 @@ static void printHelp() {
 static void printSummary() {
   uint8_t passed = 0, invalid = 0;
   printDivider('=');
-  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core + Wi-Fi FTM v1.1)\n", TAG_NODE_ID);
+  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core + Wi-Fi FTM v1.2)\n", TAG_NODE_ID);
   printDivider('-');
   for (uint8_t i = 0; i < SCENARIO_COUNT; i++) {
     if (g_results[i] == 1) passed++;
@@ -6788,6 +6996,50 @@ static void recordTagTestEvent(const TagEvent &ev) {
   }
 }
 
+// ================= LOCALIZATION SETTINGS ('k list', 'th', 'ch') =================
+static void printCalList() {
+  printDivider('-');
+  Serial.println(" ANCHOR CALIBRATION (measured = a x true + b)");
+  uint8_t shown = 0;
+  for (uint8_t id = 1; id <= LOC_MAX_ANCHOR_ID; id++) {
+    AnchorCal c;
+    calRead(id, c);
+    if (c.n == 0 && !c.legacy) continue;
+    shown++;
+    if (c.legacy) {
+      Serial.printf("  A%u: old offset %+.2f m from v1.1 - recalibrate with 'k %u <m>' at 2-3 distances\n",
+                    (unsigned)id, c.b, (unsigned)id);
+      continue;
+    }
+    Serial.printf("  A%u: %u point(s) at", (unsigned)id, (unsigned)c.n);
+    for (uint8_t i = 0; i < c.n; i++) Serial.printf(" %.2f", c.truth[i]);
+    Serial.print(" m ->");
+    if (c.n >= 2 && !c.slopeDropped && c.a != 1.0f) Serial.printf(" a %.3f,", c.a);
+    Serial.printf(" b %+.2f m, fit error %.2f m%s\n", c.b, c.rms, c.slopeDropped ? " (slope dropped)" : "");
+  }
+  if (!shown) Serial.println("  No anchor is calibrated yet: tag 3.00 m from an anchor, in clear view, then 'k <n> 3.00'");
+  Serial.printf("  Channel %u | tag antenna height %.2f m\n", (unsigned)g_locChannel, (float)g_tagHeightM);
+  printDivider('-');
+}
+
+static void saveLocSetting(const char *key, float value) {
+  Preferences prefs;
+  prefs.begin("vtag-loc", false);
+  prefs.putFloat(key, value);
+  prefs.end();
+}
+
+// Channel and tag height saved with 'ch' / 'th' (else the USER CONFIGURATION defaults).
+static void loadLocSettings() {
+  Preferences prefs;
+  prefs.begin("vtag-loc", true);
+  const float ch = prefs.getFloat("ch", (float)LOC_CHANNEL);
+  const float th = prefs.getFloat("th", LOC_TAG_HEIGHT_M);
+  prefs.end();
+  g_locChannel = (ch >= 1.0f && ch <= 13.0f) ? (uint8_t)lroundf(ch) : LOC_CHANNEL;
+  g_tagHeightM = (th >= 0.0f && th <= 3.0f) ? th : LOC_TAG_HEIGHT_M;
+}
+
 // ================= SERIAL COMMANDS (line based; also works without a line ending) =================
 static void runCommand(const char *cmd) {
   while (*cmd == ' ') cmd++;
@@ -6798,6 +7050,35 @@ static void runCommand(const char *cmd) {
     const int got = sscanf(cmd, "%d %f %f", &n, &tx, &ty);
     if (n >= 1 && n <= SCENARIO_COUNT) startTest((uint8_t)(n - 1), got == 3 && n - 1 == SC_LOCATION, tx, ty);
     else Serial.printf("[CMD] Test number must be 1-%u\n", (unsigned)SCENARIO_COUNT);
+    return;
+  }
+  // two-letter settings first: 'ch' is not the IMU's 'c', 'th' has no one-letter twin
+  if ((cmd[0] == 'c' || cmd[0] == 'C') && (cmd[1] == 'h' || cmd[1] == 'H')) {
+    int ch = 0;
+    if (sscanf(cmd + 2, "%d", &ch) != 1) {
+      Serial.printf("[CMD] Wi-Fi channel is %u. Change it with 'ch <1-13>' (set the same 'ch' on every anchor)\n",
+                    (unsigned)g_locChannel);
+    } else if (ch < 1 || ch > 13) {
+      Serial.println("[CMD] Channel must be 1-13");
+    } else {
+      saveLocSetting("ch", (float)ch);
+      Serial.printf("[CMD] Channel %d saved - restarting. Type 'ch %d' on every anchor too.\n", ch, ch);
+      delay(300);
+      ESP.restart();
+    }
+    return;
+  }
+  if ((cmd[0] == 't' || cmd[0] == 'T') && (cmd[1] == 'h' || cmd[1] == 'H')) {
+    float h = 0.0f;
+    if (sscanf(cmd + 2, "%f", &h) != 1) {
+      Serial.printf("[CMD] Tag antenna height is %.2f m. Change it with 'th <m>', e.g. 'th 0.8'\n", (float)g_tagHeightM);
+    } else if (h < 0.0f || h > 3.0f) {
+      Serial.println("[CMD] Height must be 0-3 m (the tag's antenna above the floor)");
+    } else {
+      g_tagHeightM = h;
+      saveLocSetting("th", h);
+      Serial.printf("[CMD] Tag antenna height set to %.2f m (saved)\n", h);
+    }
     return;
   }
   switch (cmd[0]) {
@@ -6826,17 +7107,27 @@ static void runCommand(const char *cmd) {
       float metres = 0.0f;
       if (!LOC_ENABLED) {
         Serial.println("[CMD] Localization is off (LOC_ENABLED = false)");
+      } else if (strcmp(arg, "list") == 0) {
+        printCalList();
       } else if (strcmp(arg, "clear") == 0) {
-        g_calClear = true;
-        Serial.println("[CMD] Clearing the anchor calibrations");
+        g_calClearId = 255;
+        Serial.println("[CMD] Clearing all anchor calibrations");
+      } else if (sscanf(arg, "clear %d", &id) == 1) {
+        if (id >= 1 && id <= LOC_MAX_ANCHOR_ID) {
+          g_calClearId = (uint8_t)id;
+          Serial.printf("[CMD] Clearing the calibration of A%d\n", id);
+        } else {
+          Serial.println("[CMD] Anchor number must be 1-9");
+        }
       } else if (sscanf(arg, "%d %f", &id, &metres) == 2 && id >= 1 && id <= LOC_MAX_ANCHOR_ID && metres >= 0.5f &&
                  metres <= 50.0f) {
         g_calMetres = metres;
         g_calAnchor = (uint8_t)id;
-        Serial.printf("[CMD] Calibrating A%d at %.2f m: keep the tag still and in line of sight (up to %u s)\n", id,
+        Serial.printf("[CMD] Calibrating A%d at %.2f m: keep the tag still and in clear view (up to %u s)\n", id,
                       metres, (unsigned)(LOC_CAL_SAMPLES * 2 * FTM_TIMEOUT_MS / 1000UL));
       } else {
-        Serial.println("[CMD] Usage: k <anchor 1-9> <straight-line distance in m>, e.g. 'k 2 3.00' - or 'k clear'");
+        Serial.println("[CMD] Usage: k <anchor 1-9> <straight-line distance in m>, e.g. 'k 2 3.00' - or 'k list', "
+                       "'k clear', 'k clear 2'");
       }
       break;
     }
@@ -6905,7 +7196,7 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);
 
   printDivider('=');
-  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.1\n", TAG_NODE_ID);
+  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.2\n", TAG_NODE_ID);
   Serial.println("  LD2410C radar + SCD40 CO2 + MPU6050 IMU -> Life Probability Index");
   Serial.println("  Wi-Fi FTM to the ESP32-C3 anchors -> position on the floor");
   printDivider('=');
@@ -6914,8 +7205,11 @@ void setup() {
   Serial.printf("[INIT] Radar UART on RX GPIO %d / TX GPIO %d at %lu baud, range %.1f m\n", RADAR_RX_PIN,
                 RADAR_TX_PIN, (unsigned long)RADAR_BAUD, RADAR_RANGE_CM / 100.0f);
   if (LOC_ENABLED) {
+    loadLocSettings();
     Serial.printf("[INIT] Localization: Wi-Fi FTM on channel %u to anchors named %s<n>_x_y_h; radio packet every %.0f s\n",
-                  (unsigned)LOC_CHANNEL, LOC_SSID_PREFIX, RADIO_PERIOD_MS / 1000.0f);
+                  (unsigned)g_locChannel, LOC_SSID_PREFIX, RADIO_PERIOD_MS / 1000.0f);
+    Serial.printf("[INIT] Tag antenna %.2f m above the floor ('th <m>' to change); 'k list' shows the calibration\n",
+                  (float)g_tagHeightM);
   } else {
     Serial.println("[INIT] Localization off (LOC_ENABLED = false)");
   }
