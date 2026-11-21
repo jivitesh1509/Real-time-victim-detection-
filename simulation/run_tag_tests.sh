@@ -1,7 +1,8 @@
 #!/bin/sh
 # Extracts the detection engines from the tag firmware, checks that its IMU
-# blocks are identical to the validated MPU6050 module and its radio packet to
-# the anchor sketch's, and runs the tag and localization tests.
+# blocks are identical to the validated MPU6050 module, its radio packet to the
+# anchor sketch's and its localization engine to LocTest_ESP32S3's, and runs
+# the tag and localization tests.
 set -e
 cd "$(dirname "$0")"
 TAG=../VictimTag_ESP32S3/VictimTag_ESP32S3.ino
@@ -30,6 +31,16 @@ else
   echo "ERROR: the radio packet differs between the tag and FTM_Anchor_ESP32C3"; rm -f tag_pkt.tmp anc_pkt.tmp; exit 1
 fi
 rm -f tag_pkt.tmp anc_pkt.tmp
+# The localization test sketch must use the tag's localization settings and engine unchanged.
+LT=../LocTest_ESP32S3/LocTest_ESP32S3.ino
+sed -n '/^\/\/ -* Localization: Wi-Fi FTM to the ESP32-C3 anchors/,/^static const uint32_t RADIO_PERIOD_MS/p;/^\/\/ Milliseconds from t to now/,/^};/p;/^\/\/ =* LOCALIZATION ENGINE =*$/,/^static_assert(sizeof(TagRadioPacket) <= 250/p' "$TAG" > tag_loc.tmp
+sed -n '/^\/\/ -* Localization: Wi-Fi FTM to the ESP32-C3 anchors/,/^static const uint32_t RADIO_PERIOD_MS/p;/^\/\/ Milliseconds from t to now/,/^};/p;/^\/\/ =* LOCALIZATION ENGINE =*$/,/^static_assert(sizeof(TagRadioPacket) <= 250/p' "$LT" > lt_loc.tmp
+if [ "$(wc -l < tag_loc.tmp)" -gt 400 ] && cmp -s tag_loc.tmp lt_loc.tmp; then
+  echo "LocTest_ESP32S3: localization settings and engine identical to the tag ($(wc -l < tag_loc.tmp) lines)"
+else
+  echo "ERROR: LocTest_ESP32S3's localization settings or engine differ from the tag's"; rm -f tag_loc.tmp lt_loc.tmp; exit 1
+fi
+rm -f tag_loc.tmp lt_loc.tmp
 g++ -std=c++11 -O2 -Wall -Wextra -o test_tag test_tag.cpp
 g++ -std=c++11 -O2 -Wall -Wextra -o test_loc test_loc.cpp
 ./test_tag
