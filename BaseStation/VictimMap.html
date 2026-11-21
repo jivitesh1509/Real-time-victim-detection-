@@ -374,6 +374,8 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   const f1 = (v) => Number(v).toFixed(1);
   const f2 = (v) => Number(v).toFixed(2);
   const hasFix = (p) => p && (p.loc === 'fix' || p.loc === 'poor_geometry');
+  // A node named LOC... is LocTest_ESP32S3: position only, no sensors and no LPI.
+  const isTestNode = (node) => /^LOC/.test(node);
   const clock = () => new Date().toLocaleTimeString([], { hour12: false });
   const ageText = (ms) => ms < 1500 ? 'just now' : `${Math.round(ms / 1000)} s ago`;
   function compText(mask) {
@@ -399,7 +401,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   function diffEvents(node, prev, p) {
     if (!prev) {
       const where = hasFix(p) ? `, at x ${f2(p.x)} m, y ${f2(p.y)} m` : '';
-      log('info', node, `Heard via anchor A${p.via}${p.rssi ? ` (${p.rssi} dBm)` : ''}: ${p.state}, LPI ${p.lpi}${where}`);
+      log('info', node, `Heard via anchor A${p.via}${p.rssi ? ` (${p.rssi} dBm)` : ''}: ${isTestNode(node) ? 'position test, no sensors' : `${p.state}, LPI ${p.lpi}`}${where}`);
       if (p.alert) log('alert', node, `VICTIM ALERT, LPI ${p.lpi}: ${compText(p.components)}`);
       return;
     }
@@ -551,6 +553,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   function statePill(t) {
     if (isStale(t)) return h('span', { class: 'pill stale' }, 'not heard');
     if (t.pkt.alert) return h('span', { class: 'pill alert' }, 'alert');
+    if (isTestNode(t.node)) return h('span', { class: 'pill' }, 'position test');
     return h('span', { class: `pill${t.pkt.state === 'ARMED' ? ' armed' : ''}` }, t.pkt.state);
   }
   function renderTags() {
@@ -572,7 +575,8 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
         onclick: () => { S.selected = t.node; renderAll(); },
       },
       h('span', { class: 'nm' }, t.node, statePill(t)),
-      h('span', { class: 'lpi num' }, String(p.lpi), h('small', null, ' LPI')),
+      isTestNode(t.node) ? h('span', { class: 'lpi' }, h('small', null, 'no sensors'))
+        : h('span', { class: 'lpi num' }, String(p.lpi), h('small', null, ' LPI')),
       h('span', { class: 'meta', style: 'grid-column: 1 / -1' }, pos, ' · ', ageText(performance.now() - t.lastMs)));
     }));
     if (focused) {
@@ -591,6 +595,21 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     }
     const p = t.pkt;
     const kids = [];
+    if (isTestNode(t.node)) {
+      const age = performance.now() - t.lastMs;
+      const pos = hasFix(p)
+        ? `x ${f2(p.x)} m, y ${f2(p.y)} m, ±${f1(p.err)} m (${p.used} anchors${p.loc === 'poor_geometry' ? ', poor geometry' : ''})`
+        : (LOC_TEXT[p.loc] || p.loc);
+      box.replaceChildren(h('h2', { class: 'mono' }, t.node),
+        h('div', null, h('p', { class: 'eyebrow' }, 'Localization test'),
+          h('p', null, 'No sensors on this board: it runs LocTest_ESP32S3, the victim tag\'s position engine on its own. ' +
+            'Use the anchors table and Check accuracy to test and calibrate.')),
+        h('dl', { class: 'facts' },
+          h('dt', null, 'Position'), h('dd', null, pos),
+          h('dt', null, 'Radio'), h('dd', { id: 'linkAge' }, isStale(t) ? `not heard for ${Math.round(age / 1000)} s`
+            : `via A${p.via}${p.rssi ? `, ${p.rssi} dBm` : ''}, ${ageText(age)}, packet #${p.seq}`)));
+      return;
+    }
     if (p.alert) {
       kids.push(h('div', { class: 'banner', role: 'status' },
         h('strong', null, 'VICTIM ALERT'),
@@ -840,7 +859,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       ctx.fillStyle = stale ? c.surface : col; ctx.fill();
       ctx.strokeStyle = stale ? c.muted : c.surface; ctx.lineWidth = 2; ctx.stroke();
       // label
-      const text = `${t.node}  LPI ${p.lpi}${p.alert && !stale ? '  ALERT' : ''}`;
+      const text = isTestNode(t.node) ? `${t.node}  test` : `${t.node}  LPI ${p.lpi}${p.alert && !stale ? '  ALERT' : ''}`;
       ctx.font = `600 12px ${c.mono}`;
       const tw = ctx.measureText(text).width;
       let lx = px + 14, ly = py - 14;
@@ -864,7 +883,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       ctx.fillText(msg, ox + spanX * k / 2, oy + spanY * k / 2);
     }
     // text description for screen readers
-    const desc = sortedTags().map((t) => `${t.node} ${hasFix(t.pkt) ? `at x ${f1(t.pkt.x)} y ${f1(t.pkt.y)} m` : 'no position'}, LPI ${t.pkt.lpi}${t.pkt.alert ? ', victim alert' : ''}`);
+    const desc = sortedTags().map((t) => `${t.node} ${hasFix(t.pkt) ? `at x ${f1(t.pkt.x)} y ${f1(t.pkt.y)} m` : 'no position'}${isTestNode(t.node) ? ', position test' : `, LPI ${t.pkt.lpi}`}${t.pkt.alert ? ', victim alert' : ''}`);
     canvas.setAttribute('aria-label', `Floor map with ${S.anchors.size} anchors. ${desc.join('; ') || 'No tags.'}`);
   }
   canvas.addEventListener('click', (e) => {
