@@ -262,7 +262,7 @@ Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB
 - It then tests the new engines with simulated sensor data:
   - LD2410C frames are encoded byte for byte and fed through the parser.
   - The SCD40 is modelled with its datasheet response time (τ63 = 60 s), 5 s readings and noise.
-- Result: **62 passed, 0 failed**, plus **38 of 38** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
+- Result: **62 passed, 0 failed**, plus **38 of 38** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch, and that the localization engine is identical in the tag and `LocTest_ESP32S3`. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
 
 | Group | Result |
 |---|---|
@@ -373,6 +373,8 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
    - repeat for every anchor, then type `k list` to check them all. `k clear 2` clears one anchor, `k clear` all.
 6. **Check the accuracy.** Put the tag on a tape-measured spot. On the map (step 7), enter that x, y under **Check accuracy** and press *Set true spot*: it shows the error now, the average and the 95 % value, and the anchors table shows which anchor is more than 0.5 m off. Or type `13 <x> <y>` on the tag (test T13). Repeat at 2–3 spots.
 7. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first).
+
+**Localization on its own:** `LocTest_ESP32S3` runs only this localization (the same code, checked identical by `run_tag_tests.sh`) on a board with no sensors. Use it to calibrate and check the anchors before the sensors are ready, or to demonstrate localization by itself. Its calibration is kept in the same flash area, so after calibrating the tag board with it, this sketch starts already calibrated. See its README.
 
 ### How the position is worked out
 

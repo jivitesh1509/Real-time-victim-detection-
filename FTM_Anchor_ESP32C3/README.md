@@ -51,7 +51,7 @@ Example for a 6 × 5 m area:
 | 3 | `id 3`, `pos 6 5 1.2` | opposite corner |
 | 4 | `id 4`, `pos 0 5 1.2` | along y |
 
-**Placement:** around the area, ideally at the corners; antenna 1–1.5 m above the floor; line of sight to where the tag will be; not all on one wall. Mount all four the same way (antenna end up, chip side facing the area) and keep them there: calibration belongs to the mounting. Then calibrate each anchor from the tag with `k` at 2–3 distances (VictimTag README, section 10).
+**Placement:** around the area, ideally at the corners; antenna 1–1.5 m above the floor; line of sight to where the tag will be; not all on one wall. Mount all four the same way (antenna end up, chip side facing the area) and keep them there: calibration belongs to the mounting. Then calibrate each anchor from the tag with `k` at 2–3 distances (VictimTag README, section 10). To test the anchors before the tag's sensors are ready, use `LocTest_ESP32S3`: the tag's localization alone, on a board with no sensors.
 
 ## 5. LED (GPIO 8)
 
@@ -93,7 +93,7 @@ The page opens with demo data, so it can be shown without hardware. Connecting r
 | The tag says `no anchors found` | Anchor powered and set up (`show`)? Same channel as the tag (type `ch` on the tag to see it)? |
 | The tag finds the anchor but it shows "no answer" | Too far or blocked. SuperMini antennas are weak: keep anchors within about 10–15 m in line of sight |
 | `[FAULT] Wi-Fi access point did not start` | Wrong board selected (choose ESP32C3 Dev Module), then restart |
-| No `[TAG]` lines | The tag must be running v1.1 with `LOC_ENABLED = true`, on the same channel |
+| No `[TAG]` lines | The tag must be running v1.1 or later (or `LocTest_ESP32S3`) with `LOC_ENABLED = true`, on the same channel |
 | The map cannot open the port | Close the Serial Monitor; use Chrome or Edge on a computer |
 
 The transmit power is set to 8.5 dBm (`ANCHOR_TX_POWER`). Many SuperMini boards have a poorly tuned antenna and lose Wi-Fi at full power. If yours is stable at a higher setting, raise it for more range.
