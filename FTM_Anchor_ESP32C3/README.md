@@ -37,7 +37,7 @@ Open the Serial Monitor and type:
 |---|---|
 | `id 1` | anchor number 1–9, **different on every anchor** |
 | `pos 0 0 1.2` | x, y and antenna height in metres, measured with a tape from one corner of the area |
-| `ch 1` | Wi-Fi channel (default 1). It must be the same as `LOC_CHANNEL` in the tag |
+| `ch 1` | Wi-Fi channel (default 1). It must be the same on every anchor and on the tag (type `ch <n>` on the tag too) |
 | `show` | print the settings |
 
 The anchor saves each setting and restarts under its new Wi-Fi name. A board that has no number yet advertises `VTA0_...`, which the tag ignores.
@@ -51,7 +51,7 @@ Example for a 6 × 5 m area:
 | 3 | `id 3`, `pos 6 5 1.2` | opposite corner |
 | 4 | `id 4`, `pos 0 5 1.2` | along y |
 
-**Placement:** around the area, ideally at the corners; antenna 1–1.5 m above the floor; line of sight to where the tag will be; not all on one wall. Then calibrate each anchor from the tag with `k` (VictimTag README, section 10).
+**Placement:** around the area, ideally at the corners; antenna 1–1.5 m above the floor; line of sight to where the tag will be; not all on one wall. Mount all four the same way (antenna end up, chip side facing the area) and keep them there: calibration belongs to the mounting. Then calibrate each anchor from the tag with `k` at 2–3 distances (VictimTag README, section 10).
 
 ## 5. LED (GPIO 8)
 
@@ -90,7 +90,7 @@ The page opens with demo data, so it can be shown without hardware. Connecting r
 
 | Symptom | Action |
 |---|---|
-| The tag says `no anchors found` | Anchor powered and set up (`show`)? Same channel as the tag's `LOC_CHANNEL`? |
+| The tag says `no anchors found` | Anchor powered and set up (`show`)? Same channel as the tag (type `ch` on the tag to see it)? |
 | The tag finds the anchor but it shows "no answer" | Too far or blocked. SuperMini antennas are weak: keep anchors within about 10–15 m in line of sight |
 | `[FAULT] Wi-Fi access point did not start` | Wrong board selected (choose ESP32C3 Dev Module), then restart |
 | No `[TAG]` lines | The tag must be running v1.1 with `LOC_ENABLED = true`, on the same channel |

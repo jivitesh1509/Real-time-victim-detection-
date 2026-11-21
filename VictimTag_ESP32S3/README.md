@@ -1,4 +1,4 @@
-# Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.1)
+# Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.2)
 
 **Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the tag node of Phase 3: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3-WROOM-1-N16R8, fused into the Life Probability Index (LPI), and located on the floor plan by Wi-Fi FTM ranging to ESP32-C3 anchors (section 10)
@@ -216,7 +216,7 @@ Type the test number and press Enter. Each test prints its instructions and a 3-
 
 T13 needs 3 or more anchors answering and does not need the tag armed (section 10).
 
-Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>` = calibrate anchor n, `k clear`, `c` = recalibrate the IMU, `r` = re-configure the radar, `x` = abort the test, `h` = menu.
+Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>` = add a calibration point for anchor n, `k list`, `k clear [n]`, `th <m>` = tag antenna height, `ch <n>` = Wi-Fi channel, `c` = recalibrate the IMU, `r` = re-configure the radar, `x` = abort the test, `h` = menu.
 
 **Suggested demonstration order:** 1, 3, 4, 7, 8, 9, 6, 5, 10, 11, 12, 2, 13, then `s`.
 
@@ -262,7 +262,7 @@ Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB
 - It then tests the new engines with simulated sensor data:
   - LD2410C frames are encoded byte for byte and fed through the parser.
   - The SCD40 is modelled with its datasheet response time (τ63 = 60 s), 5 s readings and noise.
-- Result: **62 passed, 0 failed**, plus **31 of 31** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
+- Result: **62 passed, 0 failed**, plus **38 of 38** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
 
 | Group | Result |
 |---|---|
@@ -319,10 +319,10 @@ All parameters are in the **USER CONFIGURATION** block at the top of the sketch.
 | Hold-off too long for demonstrations | `FUSION_HOLDOFF_MS` | 30000 (or type `a`) |
 | A different site altitude | `CO2_SENSOR_ALTITUDE_M` | metres above sea level |
 | Each tag needs its own name | `TAG_NODE_ID` | "TAG-02", ... |
-| Anchors on another Wi-Fi channel | `LOC_CHANNEL` | the anchors' channel (`ch` on each anchor) |
+| Anchors on another Wi-Fi channel | type `ch <n>` on the tag (saved; `LOC_CHANNEL` is only the default) | the same channel as `ch` on every anchor |
 | Position jumps around | `LOC_SMOOTH_S` / `LOC_RANGE_WINDOW` | 20 / 7 (slower to follow a move) |
 | A good anchor is often left out | `LOC_OUTLIER_M` | 2.0 (a blocked path must be further off to be caught) |
-| The tag sits higher or lower than 0.2 m | `LOC_TAG_HEIGHT_M` | its antenna height above the floor |
+| The tag sits higher or lower than 0.2 m | type `th <m>` on the tag (saved; `LOC_TAG_HEIGHT_M` is only the default) | its antenna height above the floor, e.g. `th 0.8` on a table |
 | No localization wanted | `LOC_ENABLED` | false (no Wi-Fi; detection is unchanged) |
 
 After any change, run `simulation/run_tag_tests.sh` (Linux/WSL with g++) to confirm that nothing else broke.
@@ -337,11 +337,14 @@ After any change, run `simulation/run_tag_tests.sh` (Linux/WSL with g++) to conf
 | `[INIT] MPU6050 not detected` | As in the IMU module guide |
 | `[FAULT] ... silent / lost` | Loose wire; recovery is automatic. The other sensors keep working |
 | Nothing ever scores | Check the State: scoring starts only when ARMED (wait 60 s or type `a`) |
-| `LOCATION: no anchors found on channel 1` | Anchors powered? Set up (`id`, `pos`)? Same channel as `LOC_CHANNEL`? An anchor with no number advertises `VTA0...` and is ignored |
+| `LOCATION: no anchors found on channel 1` | Anchors powered? Set up (`id`, `pos`)? Same channel as the tag (`ch` shows it)? An anchor with no number advertises `VTA0...` and is ignored |
 | `LOCATION: 4 anchors found, 2 answering` | Type `l`: an anchor showing "no answer" is out of range or blocked. Move it closer or into line of sight |
 | `[LOC] Two anchors are set to number 3` | Give each anchor its own `id` |
 | `[LOC] Anchor A2 left out: its range disagrees by 2.4 m` | A blocked or reflected path; the position uses the other anchors. Frequent on a clear line of sight: calibrate that anchor (`k`) |
-| Position off by a metre or more everywhere | Calibrate every anchor with `k` (raw FTM ranges often carry a fixed offset); check each anchor's `pos` against the tape |
+| Position off by a metre or more everywhere | Calibrate every anchor with `k` at 2–3 distances (raw FTM ranges carry a bias); `k list` shows which anchors are done. Check each anchor's `pos` against the tape, and the tag height with `th` |
+| `[LOC] A2: fit error above 0.3 m` | One calibration point is off (wrong tape distance, or someone stood in the way): redo that distance, the new point replaces it |
+| `[LOC] A2: the points did not give a believable slope` | The tape distances or the anchor's path are wrong: only an offset is used. Check them and redo the points |
+| Map's *Check accuracy* shows one anchor `· recalibrate` | That anchor's distance is more than 0.5 m off at the true spot: add or redo its `k` points. `· blocked?` means the tag left it out: clear its path first |
 | `LOCATION: ... poor anchor geometry` | The anchors are on one line or bunched together: spread them around the area |
 
 ## 10. Localization (Wi-Fi FTM)
@@ -361,23 +364,29 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
 
 1. **Anchors.** Flash `FTM_Anchor_ESP32C3` on each ESP32-C3 (see its README). In its Serial Monitor give each anchor its own number and position, for example `id 1` then `pos 0 0 1.2` (x, y and antenna height in metres).
 2. **Place them around the search area**, ideally at the corners, with the antenna 1–1.5 m above the floor and a clear line of sight to the area. Do not put them all on one wall. Measure x and y with a tape from one corner (x along one wall, y along the other).
-3. **Tag.** Upload this sketch. Within a few seconds the report shows `LOCATION: ...`. Type `l` to see each anchor's range, signal and offset.
-4. **Calibrate each anchor once.** ESP32 FTM ranges often carry a fixed offset of a metre or more. Put the tag still at a tape-measured straight-line distance from the anchor (3 m works well), in line of sight, and type `k <anchor> <metres>`, e.g. `k 1 3.00`. Repeat for each anchor. The offsets are kept in flash; `k clear` removes them.
-5. **Validate.** Put the tag at a measured spot and type `13 <x> <y>`, e.g. `13 2.50 1.80` (test T13).
-6. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first).
+3. **Tag.** Upload this sketch (the banner says v1.2). Within a few seconds the report shows `LOCATION: ...`. Type `l` to see each anchor's range, signal and calibration.
+4. **Tell the tag its height.** Measure the tag's antenna height above the floor and type `th <m>`, e.g. `th 0.8` on a table (default 0.2 m, a tag on the floor). It is saved. If the anchors use another channel, type `ch <n>` too (saved; the tag restarts).
+5. **Calibrate each anchor, at 2–3 distances.** ESP32 FTM ranges carry a bias of a metre or more that differs per anchor; calibration removes it. With the anchors in their final places and mounting:
+   - put the tag still, in clear view, at a tape-measured **straight-line** distance from anchor 1's antenna, nobody in between;
+   - type `k 1 1.50`, wait for `[LOC] A1 calibration point 1 of 3 saved` (up to about a minute), then repeat at 3.00 m (`k 1 3.00`) and 5.00 m (`k 1 5.00`);
+   - the tag fits *measured = a × true + b* and prints it with its fit error; one point gives an offset only. A point at the same distance replaces the old one;
+   - repeat for every anchor, then type `k list` to check them all. `k clear 2` clears one anchor, `k clear` all.
+6. **Check the accuracy.** Put the tag on a tape-measured spot. On the map (step 7), enter that x, y under **Check accuracy** and press *Set true spot*: it shows the error now, the average and the 95 % value, and the anchors table shows which anchor is more than 0.5 m off. Or type `13 <x> <y>` on the tag (test T13). Repeat at 2–3 spots.
+7. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first).
 
 ### How the position is worked out
 
 | Step | What it does |
 |---|---|
 | Range filter | median of the last 5 ranges to each anchor, so one reflection does not move the position; their spread gives each anchor's uncertainty |
-| Height | FTM measures the straight line to the anchor; the anchor's height above the tag (`LOC_TAG_HEIGHT_M`) is taken out to get the distance along the floor |
+| Calibration | each measured range is corrected with its anchor's model, *true = (measured − b) / a*, fitted by `k` from 1–3 tape-measured distances (a slope outside 0.8–1.25 is not believed: offset only) |
+| Height | FTM measures the straight line to the anchor; the anchor's height above the tag (`th`) is taken out to get the distance along the floor |
 | Solver | linear least-squares start, then Gauss-Newton weighted by each anchor's uncertainty |
 | Blocked path | with 4 or more anchors, each anchor is left out in turn. A blocked or reflected path only makes a range **longer**, so an anchor is dropped only if it measures more than 1.5 m beyond where the others place it, and the rest then agree. If two anchors could equally be the blocked one, the ± is widened to cover both answers |
 | Accuracy (±) | geometry factor (GDOP) × the larger of the residual and the range uncertainty, at least 0.3 m. Anchors on one line or bunched together are flagged as poor geometry |
 | Tracking | 10 s smoothing; a single jump of more than 3 m is ignored and two in a row are followed; the position restarts when the tag is handled (PLACING) |
 
-### Simulation results (`simulation/test_loc.cpp`, 31 of 31)
+### Simulation results (`simulation/test_loc.cpp`, 38 of 38)
 
 | Check | Result |
 |---|---|
@@ -388,6 +397,8 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
 | One anchor +3 m (blocked path) | left out in 94 % of fixes; mean error 0.39 m. In the other 6 % two anchors could equally be the blocked one: the widened ± covered the true spot in all of them |
 | Full pipeline: slant ranges with noise and 10 % reflections (+1–4 m), filter, solver, tracker | 36 spots: mean 0.09 m, worst 0.27 m |
 | Anchors on one wall / bunched in a corner | flagged as poor geometry |
+| Calibration: anchors with a typical ESP32 bias (0.8–2.0 m, scale 1.00–1.06), 6 × 6 m room | uncalibrated mean error **2.23 m**; after a 3-point `k` of each anchor **0.13 m** (95 % within 0.25 m) |
+| Calibration model | one point = offset; two points recover a known scale and offset; 5 cm noise corrected within 0.1 m over 1–6 m; a bad slope or points too close fall back to offset only |
 | Wi-Fi names, range filter, height correction, tracker, radio packet layout | all pass |
 
 ### Limits
@@ -396,7 +407,7 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
 2. **Rubble blocks and reflects Wi-Fi.** A reflected path is longer than the true one. With 4 anchors one blocked anchor is left out; two blocked anchors, or a blocked path with only 3 anchors, give a wrong position with a larger ±.
 3. **The position is the tag's.** The radar says the person is within its distance of the tag (up to 3 m), in an unknown direction. The map draws that ring.
 4. **2D only.** The tag height is a fixed setting; a tag much higher or lower than that adds error.
-5. **One Wi-Fi channel** for all anchors and the tag (`LOC_CHANNEL`). A busy channel slows the ranging.
+5. **One Wi-Fi channel** for all anchors and the tag (`ch`). A busy channel slows the ranging.
 6. Up to 9 anchor numbers, 6 used at once. The map needs Chrome or Edge on a computer (Web Serial).
 
 ### Radio packet
