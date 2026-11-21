@@ -118,6 +118,7 @@ header { display: flex; flex-wrap: wrap; align-items: end; justify-content: spac
 .lg.person { width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed var(--s1); }
 .lg.range { width: 18px; height: 0; border-top: 1.5px dashed var(--axis); }
 .lg.blocked { width: 18px; height: 0; border-top: 1.5px dashed var(--warn); }
+.lg.truth { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--good-ink); }
 
 /* ---------- tag panel ---------- */
 .panel { display: grid; gap: 0; }
@@ -177,7 +178,7 @@ dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .empty { color: var(--ink-2); font-size: 14px; display: grid; gap: 6px; }
 
 /* ---------- lower row ---------- */
-.lower { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.lower { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .lower .card { padding: 14px 16px; display: grid; gap: 10px; }
 .tablebox { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
@@ -197,11 +198,36 @@ td.st-none { color: var(--muted); }
 .log li.warn .tx { color: var(--warn); }
 .foot { font-size: 12.5px; color: var(--muted); max-width: 90ch; }
 
+/* ---------- accuracy check ---------- */
+.check { padding: 14px 16px; display: grid; gap: 12px; }
+.check-head { display: grid; gap: 4px; }
+.check-head p { font-size: 13.5px; color: var(--ink-2); max-width: 85ch; }
+.check-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 12px; margin: 0; }
+.check-form .fld { display: grid; gap: 4px; }
+.check-form label { font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.check-form input {
+  width: 7.5em; font: inherit; font-size: 14px; padding: 7px 10px; border: 1px solid var(--axis); border-radius: 8px;
+  background: var(--surface); color: var(--ink); font-variant-numeric: tabular-nums;
+}
+.check-msg { font-size: 13.5px; color: var(--ink-2); }
+.check-msg.err { color: var(--alert-ink); }
+.check-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.stat { border: 1px solid var(--hair); border-radius: 10px; padding: 8px 12px; display: grid; gap: 2px; min-width: 0; }
+.stat .k { font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.stat .v { font-size: 22px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.stat .s { font-size: 12.5px; color: var(--muted); }
+.stat.good .v { color: var(--good-ink); }
+.stat.warn .v { color: var(--warn); }
+.stat.bad .v { color: var(--alert-ink); }
+td.diff-ok { color: var(--good-ink); }
+td.diff-bad { color: var(--warn); font-weight: 600; }
+
 @media (max-width: 960px) {
   .main, .lower { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 480px) {
   h1 { font-size: 25px; }
+  .check-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .comps { grid-template-columns: minmax(0, 1fr); }
   .lpi-big { font-size: 38px; }
 }
@@ -247,6 +273,7 @@ td.st-none { color: var(--muted); }
         <span><i class="lg person"></i>person within radar distance</span>
         <span><i class="lg range"></i>measured range</span>
         <span><i class="lg blocked"></i>blocked path, left out</span>
+        <span><i class="lg truth"></i>true spot (accuracy check)</span>
       </div>
     </div>
 
@@ -259,12 +286,29 @@ td.st-none { color: var(--muted); }
     </div>
   </div>
 
+  <div class="card check">
+    <div class="check-head">
+      <h2>Check accuracy</h2>
+      <p>Put the tag on a tape-measured spot and enter it here. The panel shows how far the reported position is from it,
+        and the anchors table shows which anchor's distance is off by more than 0.5 m: clear its path if the tag left it out
+        (blocked), otherwise recalibrate it with <span class="mono">k</span>.</p>
+    </div>
+    <form class="check-form" id="checkForm" novalidate>
+      <div class="fld"><label for="trueX">True x (m)</label><input id="trueX" type="number" step="0.01" inputmode="decimal" placeholder="2.50"></div>
+      <div class="fld"><label for="trueY">True y (m)</label><input id="trueY" type="number" step="0.01" inputmode="decimal" placeholder="1.80"></div>
+      <button class="btn primary" type="submit" id="btnSetTrue">Set true spot</button>
+      <button class="btn" type="button" id="btnClearTrue">Clear</button>
+    </form>
+    <p class="check-msg" id="checkMsg">No true spot set. Measure the tag's position from anchor A1's corner, x along A1 to A2, y along A1 to A4.</p>
+    <div class="check-stats" id="checkStats" hidden></div>
+  </div>
+
   <div class="lower">
     <div class="card">
       <h2 id="anchorsTitle">Anchors</h2>
       <div class="tablebox">
         <table>
-          <thead><tr><th>Anchor</th><th>Position x, y</th><th>Height</th><th>Floor range</th><th>Signal</th><th>In the fix</th></tr></thead>
+          <thead><tr><th>Anchor</th><th>Position x, y</th><th>Height</th><th>Floor range</th><th>Expected</th><th>Difference</th><th>Signal</th><th>In the fix</th></tr></thead>
           <tbody id="anchorRows"></tbody>
         </table>
       </div>
@@ -304,7 +348,9 @@ td.st-none { color: var(--muted); }
     selected: null,
     mode: 'demo',           // demo | serial | idle
     warnedBase: false,
+    truth: null,            // {x, y}: tape-measured spot for the accuracy check
   };
+  const ERR_KEEP = 30;      // packets kept for the accuracy statistics
 
   const $ = (id) => document.getElementById(id);
   const canvas = $('map');
@@ -397,7 +443,7 @@ td.st-none { color: var(--muted); }
       }
       $('linkText').textContent = S.mode === 'demo' ? 'Demo data' : `Connected to A${m.id || '?'}`;
     } else if (m.type === 'tag' && typeof m.node === 'string') {
-      const t = S.tags.get(m.node) || { node: m.node, pkt: null, lastMs: 0, lost: false, trail: [] };
+      const t = S.tags.get(m.node) || { node: m.node, pkt: null, lastMs: 0, lost: false, trail: [], errs: [] };
       diffEvents(m.node, t.pkt, m);
       if (t.lost) log('info', m.node, 'Heard again');
       t.pkt = m;
@@ -406,6 +452,10 @@ td.st-none { color: var(--muted); }
       if (hasFix(m)) {
         t.trail.push({ x: +m.x, y: +m.y });
         if (t.trail.length > TRAIL) t.trail.shift();
+        if (S.truth) {
+          t.errs.push(Math.hypot(m.x - S.truth.x, m.y - S.truth.y));
+          if (t.errs.length > ERR_KEEP) t.errs.shift();
+        }
       } else if (m.state === 'PLACING') {
         t.trail = [];
       }
@@ -432,8 +482,66 @@ td.st-none { color: var(--muted); }
     renderTags();
     renderDetail();
     renderAnchors();
+    renderCheck();
     draw();
   }
+
+  // ---------------- accuracy check ----------------
+  function stat(label, value, sub, cls) {
+    return h('div', { class: `stat${cls ? ' ' + cls : ''}` }, h('span', { class: 'k' }, label), h('span', { class: 'v' }, value),
+      sub ? h('span', { class: 's' }, sub) : null);
+  }
+  const grade = (e) => (e <= 0.5 ? 'good' : e <= 1.0 ? 'warn' : 'bad');
+  function renderCheck() {
+    const box = $('checkStats');
+    const msg = $('checkMsg');
+    if (!S.truth) { box.hidden = true; return; }
+    const t = S.selected ? S.tags.get(S.selected) : null;
+    if (!t || !hasFix(t.pkt)) {
+      box.hidden = true;
+      msg.className = 'check-msg';
+      msg.textContent = `True spot x ${f2(S.truth.x)} m, y ${f2(S.truth.y)} m. Waiting for ${t ? t.node : 'a tag'} to report a position.`;
+      return;
+    }
+    const now = Math.hypot(t.pkt.x - S.truth.x, t.pkt.y - S.truth.y);
+    const errs = t.errs.length ? t.errs : [now];
+    const avg = errs.reduce((s, e) => s + e, 0) / errs.length;
+    const sorted = [...errs].sort((a, b) => a - b);
+    const p95 = sorted[Math.round(0.95 * (sorted.length - 1))];
+    msg.className = 'check-msg';
+    msg.textContent = `True spot x ${f2(S.truth.x)} m, y ${f2(S.truth.y)} m · ${t.node} reports x ${f2(t.pkt.x)} m, y ${f2(t.pkt.y)} m (±${f1(t.pkt.err)} m). ` +
+      'Keep the tag still: the position settles over about 10-20 s.';
+    box.hidden = false;
+    box.replaceChildren(
+      stat('Error now', `${f2(now)} m`, 'reported vs true spot', grade(now)),
+      stat('Average', `${f2(avg)} m`, `over ${errs.length} update${errs.length === 1 ? '' : 's'}`, grade(avg)),
+      stat('95 % within', `${f2(p95)} m`, 'like test 13', grade(p95)),
+      stat('Tag says ±', `${f1(t.pkt.err)} m`, `${t.pkt.used} anchors used`, ''));
+  }
+  function setTruth(e) {
+    e.preventDefault();
+    const x = parseFloat($('trueX').value), y = parseFloat($('trueY').value);
+    const msg = $('checkMsg');
+    if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 300 || Math.abs(y) > 300) {
+      msg.className = 'check-msg err';
+      msg.textContent = 'Enter the true x and y in metres, for example 2.50 and 1.80.';
+      return;
+    }
+    S.truth = { x, y };
+    for (const t of S.tags.values()) t.errs = [];
+    log('info', '', `Accuracy check: true spot set to x ${f2(x)} m, y ${f2(y)} m`);
+    renderAll();
+  }
+  function clearTruth() {
+    S.truth = null;
+    for (const t of S.tags.values()) t.errs = [];
+    const msg = $('checkMsg');
+    msg.className = 'check-msg';
+    msg.textContent = 'No true spot set. Measure the tag\'s position from anchor A1\'s corner, x along A1 to A2, y along A1 to A4.';
+    renderAll();
+  }
+  $('checkForm').addEventListener('submit', setTruth);
+  $('btnClearTrue').addEventListener('click', clearTruth);
 
   // ---------------- tag list ----------------
   function sortedTags() {
@@ -550,15 +658,25 @@ td.st-none { color: var(--muted); }
       else if (m && m.used) { st = 'used'; cls = 'st-used'; }
       else if (m && m.fresh) st = 'ranged, not in fix';
       else if (m) st = 'no answer';
+      const ranged = m && m.fresh && m.r > 0;
+      const expected = S.truth ? Math.hypot(S.truth.x - a.x, S.truth.y - a.y) : null;
+      const diff = ranged && expected !== null ? m.r - expected : null;
+      const off = diff !== null && Math.abs(diff) > 0.5;
+      const hint = m && m.outlier ? 'blocked?' : 'recalibrate';
       return h('tr', null,
         h('td', { class: 'mono' }, `A${id}${base ? ' · USB' : ''}`),
         h('td', null, `${f2(a.x)}, ${f2(a.y)} m`),
         h('td', null, `${f2(a.z)} m`),
-        h('td', null, m && m.fresh && m.r > 0 ? `${f2(m.r)} m` : '—'),
+        h('td', null, ranged ? `${f2(m.r)} m` : '—'),
+        h('td', null, expected !== null ? `${f2(expected)} m` : '—'),
+        h('td', { class: diff === null ? 'st-none' : off ? 'diff-bad' : 'diff-ok',
+          title: off ? (m.outlier ? 'Off by more than 0.5 m and left out of the fix: clear the path between the tag and this anchor'
+            : `Off by more than 0.5 m: recalibrate with "k ${id} <distance>"`) : null },
+          diff === null ? '—' : `${diff >= 0 ? '+' : ''}${f2(diff)} m${off ? ' · ' + hint : ''}`),
         h('td', null, m && m.rssi ? `${m.rssi} dBm` : '—'),
         h('td', { class: cls }, st));
     });
-    if (!rows.length) rows.push(h('tr', null, h('td', { colspan: '6', class: 'st-none' }, 'No anchors known yet. They appear with the first tag packet.')));
+    if (!rows.length) rows.push(h('tr', null, h('td', { colspan: '8', class: 'st-none' }, 'No anchors known yet. They appear with the first tag packet.')));
     $('anchorRows').replaceChildren(...rows);
   }
 
@@ -569,6 +687,7 @@ td.st-none { color: var(--muted); }
     return {
       surface: g('--surface'), surface2: g('--surface-2'), ink: g('--ink'), ink2: g('--ink-2'), muted: g('--muted'),
       hair: g('--hair'), axis: g('--axis'), s1: g('--s1'), alert: g('--alert'), warn: g('--warn'), focus: g('--focus'),
+      good: g('--good-ink'),
       mono: g('--mono'), font: g('--font'),
     };
   }
@@ -576,6 +695,7 @@ td.st-none { color: var(--muted); }
   function bounds() {
     const xs = [], ys = [];
     for (const a of S.anchors.values()) { xs.push(a.x); ys.push(a.y); }
+    if (S.truth) { xs.push(S.truth.x); ys.push(S.truth.y); }
     for (const t of S.tags.values()) {
       if (!hasFix(t.pkt)) continue;
       const r = Math.min(Math.max(+t.pkt.err, t.pkt.presence ? +t.pkt.target_m : 0), 4);
@@ -673,6 +793,19 @@ td.st-none { color: var(--muted); }
       ctx.textAlign = right ? 'right' : 'left';
       ctx.textBaseline = py > oy + spanY * k / 2 ? 'top' : 'bottom';
       ctx.fillText(label, px + (right ? -9 : 9), py + (ctx.textBaseline === 'top' ? 7 : -7));
+    }
+    // true spot of the accuracy check, with a line to the selected tag
+    if (S.truth) {
+      const tx = X(S.truth.x), ty = Y(S.truth.y);
+      if (sel && hasFix(sel.pkt)) {
+        ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(X(sel.pkt.x), Y(sel.pkt.y));
+        ctx.setLineDash([3, 3]); ctx.strokeStyle = c.good; ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+      }
+      ctx.strokeStyle = c.good; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(tx, ty, 8, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(tx - 13, ty); ctx.lineTo(tx + 13, ty); ctx.moveTo(tx, ty - 13); ctx.lineTo(tx, ty + 13); ctx.stroke();
+      ctx.font = `600 11.5px ${c.mono}`; ctx.fillStyle = c.good; ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+      ctx.fillText('true spot', tx - 10, ty + 9);   // below-left: the tag's own label sits above-right
     }
     // tags
     const tags = sortedTags().reverse();   // alerts drawn last, on top
