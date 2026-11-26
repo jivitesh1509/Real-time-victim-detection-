@@ -222,6 +222,29 @@ td.st-none { color: var(--muted); }
 td.diff-ok { color: var(--good-ink); }
 td.diff-bad { color: var(--warn); font-weight: 600; }
 
+/* ---------- alarm (victim alert): banner, page glow ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.alarm-bar {
+  position: sticky; top: 8px; z-index: 20; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: space-between; gap: 10px 18px; padding: 14px 18px; border-radius: 12px;
+  background: var(--alert); color: var(--on-alert); animation: alarm-ring 1.2s ease-out infinite;
+}
+.alarm-txt { display: grid; gap: 4px; min-width: 0; }
+.alarm-title { display: flex; align-items: center; gap: 10px; font-size: 22px; font-weight: 700; letter-spacing: 0.04em; line-height: 1.2; }
+.alarm-title svg { width: 26px; height: 26px; flex: none; }
+.alarm-lines { display: grid; gap: 2px; font-size: 14.5px; font-weight: 500; overflow-wrap: anywhere; }
+.alarm-hint { font-size: 13px; font-weight: 600; }
+.alarm-btn { background: var(--on-alert); color: var(--alert); border-color: transparent; font-weight: 600; }
+.alarm-btn:hover { background: var(--on-alert); opacity: 0.9; }
+.alarm-btn:disabled { opacity: 0.75; }
+body.alarm::after {
+  content: ""; position: fixed; inset: 0; z-index: 40; pointer-events: none;
+  box-shadow: inset 0 0 0 5px var(--alert), inset 0 0 90px 0 rgba(224, 82, 82, 0.5);
+  animation: alarm-glow 1s ease-in-out infinite alternate;
+}
+@keyframes alarm-ring { from { box-shadow: 0 0 0 0 rgba(224, 82, 82, 0.6); } to { box-shadow: 0 0 0 14px rgba(224, 82, 82, 0); } }
+@keyframes alarm-glow { from { opacity: 1; } to { opacity: 0.2; } }
+
 @media (max-width: 960px) {
   .main, .lower { grid-template-columns: minmax(0, 1fr); }
 }
@@ -233,6 +256,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
 }
 @media (prefers-reduced-motion: reduce) {
   .stack .seg { transition: none; }
+  .alarm-bar, body.alarm::after { animation: none; }
 }
 </style>
 </head>
@@ -250,8 +274,22 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       <span class="link demo" id="linkState"><span class="dot"></span><span id="linkText">Demo data</span></span>
       <button class="btn primary" id="btnConnect" type="button">Connect anchor</button>
       <button class="btn" id="btnDemo" type="button">Stop demo</button>
+      <button class="btn" id="btnSound" type="button" aria-pressed="true" title="Buzzer when a tag raises a victim alert">Sound on</button>
     </div>
   </header>
+
+  <div class="alarm-bar" id="alarmBar" hidden>
+    <div class="alarm-txt">
+      <p class="alarm-title">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2 1 21h22L12 2Zm0 5.5 7.5 12.5h-15L12 7.5ZM11 11v5h2v-5h-2Zm0 6v2h2v-2h-2Z"/></svg>
+        <span id="alarmTitle">VICTIM ALERT</span>
+      </p>
+      <div class="alarm-lines" id="alarmLines"></div>
+      <p class="alarm-hint" id="alarmHint" hidden>Click anywhere on the page to let the buzzer sound (the browser needs one click first).</p>
+    </div>
+    <button class="btn alarm-btn" id="btnSilence" type="button">Silence buzzer</button>
+  </div>
+  <p class="sr-only" id="alarmLive" role="alert"></p>
 
   <div class="note demo" id="demoNote">
     <span><b>Demo:</b> two simulated tags in a 6 × 5 m room, running faster than a real tag. TAG-01 finds a victim; A3's path gets blocked for a while.</span>
@@ -515,7 +553,120 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     renderAnchors();
     renderCheck();
     draw();
+    updateAlarm();
   }
+
+  // ---------------- alarm: buzzer, banner, page glow, flashing title ----------------
+  // On a victim alert the page sounds a buzzer (Web Audio, no files needed), shows a red banner with the
+  // tag and its position, glows red at the edges and flashes the tab title. "Silence buzzer" stops the
+  // sound for the current alerts; a new alert sounds again. The browser only allows sound after one click
+  // on the page (Connect anchor counts).
+  const BASE_TITLE = document.title;
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  S.acked = new Set();        // tags whose current alert was silenced
+  S.announced = new Set();    // tags whose current alert was announced and selected
+  S.sound = true;
+  S.demoByUser = false;
+  try { S.sound = localStorage.getItem('victimmap.sound') !== 'off'; } catch (e) { /* storage blocked: sound on */ }
+  let audio = null, sounding = false, titleTimer = null, pulseRaf = 0;
+  function unlockAudio() {
+    try {
+      if (!audio) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audio = new AC();
+      }
+      if (audio.state === 'suspended') audio.resume().then(updateAlarm, () => {});
+    } catch (e) { audio = null; }
+  }
+  document.addEventListener('pointerdown', unlockAudio, true);
+  document.addEventListener('keydown', unlockAudio, true);
+  // Three short two-tone beeps (about 0.6 s), repeated every 1.5 s while an alert sounds.
+  function buzz() {
+    if (!audio || audio.state !== 'running') return;
+    const t0 = audio.currentTime + 0.03;
+    [990, 1320, 990].forEach((freq, i) => {
+      const o = audio.createOscillator(), g = audio.createGain(), s = t0 + i * 0.2;
+      o.type = 'square';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0, s);
+      g.gain.linearRampToValueAtTime(0.12, s + 0.01);
+      g.gain.setValueAtTime(0.12, s + 0.13);
+      g.gain.linearRampToValueAtTime(0, s + 0.15);
+      o.connect(g);
+      g.connect(audio.destination);
+      o.start(s);
+      o.stop(s + 0.17);
+    });
+  }
+  setInterval(() => { if (sounding) buzz(); }, 1500);
+  // The page opens on the demo: no alarm for it unless the demo was started with Play demo.
+  const alarmShown = () => S.mode !== 'demo' || S.demoByUser;
+  function pulseLoop() {
+    pulseRaf = 0;
+    if (!document.body.classList.contains('alarm') || reduceMotion.matches) return;
+    draw();
+    pulseRaf = requestAnimationFrame(pulseLoop);
+  }
+  function updateAlarm() {
+    const list = alarmShown() ? [...S.tags.values()].filter((t) => t.pkt && t.pkt.alert) : [];
+    const nodes = new Set(list.map((t) => t.node));
+    for (const n of [...S.acked]) if (!nodes.has(n)) S.acked.delete(n);          // over: the next alert sounds again
+    for (const n of [...S.announced]) if (!nodes.has(n)) S.announced.delete(n);
+    for (const t of list) {
+      if (S.announced.has(t.node)) continue;
+      S.announced.add(t.node);
+      $('alarmLive').textContent = `Victim alert from ${t.node}`;
+      if (S.selected !== t.node) { S.selected = t.node; scheduleRender(); }    // show the alerting tag
+    }
+    const on = list.length > 0;
+    document.body.classList.toggle('alarm', on);
+    $('alarmBar').hidden = !on;
+    const live = list.filter((t) => !isStale(t));
+    const loud = live.filter((t) => !S.acked.has(t.node));
+    const was = sounding;
+    sounding = S.sound && loud.length > 0;
+    if (sounding && !was) buzz();
+    if (!on) {
+      if (titleTimer) { clearInterval(titleTimer); titleTimer = null; document.title = BASE_TITLE; }
+      return;
+    }
+    $('alarmTitle').textContent = S.mode === 'demo' ? 'VICTIM ALERT (demo)' : 'VICTIM ALERT';
+    $('alarmLines').replaceChildren(...list.map((t) => {
+      const p = t.pkt;
+      const where = hasFix(p) ? `x ${f2(p.x)} m, y ${f2(p.y)} m (±${f1(p.err)} m)` : 'position not known yet';
+      const old = isStale(t) ? ` · not heard for ${Math.round((performance.now() - t.lastMs) / 1000)} s` : '';
+      return h('p', null, h('b', { class: 'mono' }, t.node), ` · ${where} · LPI ${p.lpi} · ${compText(p.components)}${old}`);
+    }));
+    const btn = $('btnSilence');
+    btn.hidden = !S.sound || !live.length;
+    btn.disabled = !loud.length;
+    btn.textContent = loud.length ? 'Silence buzzer' : 'Buzzer silenced';
+    $('alarmHint').hidden = !(sounding && (!audio || audio.state !== 'running'));
+    if (!titleTimer) {
+      titleTimer = setInterval(() => { document.title = document.title === BASE_TITLE ? '⚠ VICTIM ALERT' : BASE_TITLE; }, 1000);
+    }
+    if (!pulseRaf && !reduceMotion.matches) pulseRaf = requestAnimationFrame(pulseLoop);
+  }
+  $('btnSilence').addEventListener('click', () => {
+    for (const t of S.tags.values()) if (t.pkt && t.pkt.alert) S.acked.add(t.node);
+    updateAlarm();
+  });
+  function renderSoundBtn() {
+    $('btnSound').textContent = S.sound ? 'Sound on' : 'Sound off';
+    $('btnSound').setAttribute('aria-pressed', String(S.sound));
+  }
+  $('btnSound').addEventListener('click', () => {
+    S.sound = !S.sound;
+    try { localStorage.setItem('victimmap.sound', S.sound ? 'on' : 'off'); } catch (e) { /* not kept */ }
+    renderSoundBtn();
+    if (S.sound && audio) {                         // one beep: checks the laptop's volume
+      if (audio.state === 'running') buzz();
+      else audio.resume().then(buzz, () => {});
+    }
+    updateAlarm();
+  });
+  renderSoundBtn();
 
   // ---------------- accuracy check ----------------
   function stat(label, value, sub, cls) {
@@ -879,6 +1030,21 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       ctx.globalAlpha = 0.35;
       ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.stroke();
       ctx.globalAlpha = 1;
+      // victim alert: rings pulsing out from the tag (one steady ring with reduced motion)
+      if (p.alert && !stale) {
+        ctx.strokeStyle = c.alert; ctx.lineWidth = 3;
+        if (reduceMotion.matches) {
+          ctx.beginPath(); ctx.arc(px, py, 16, 0, Math.PI * 2); ctx.stroke();
+        } else {
+          const now = performance.now();
+          for (const off of [0, 0.5]) {
+            const ph = (now / 1400 + off) % 1;
+            ctx.globalAlpha = 0.9 * (1 - ph);
+            ctx.beginPath(); ctx.arc(px, py, 9 + ph * 36, 0, Math.PI * 2); ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+        }
+      }
       // person within radar distance
       if (p.presence && p.target_m > 0 && !stale) {
         ctx.beginPath(); ctx.arc(px, py, p.target_m * k, 0, Math.PI * 2);
@@ -1083,7 +1249,8 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       log('info', '', 'Demo restarted');
     }
   }
-  function startDemo() {
+  function startDemo(byUser = false) {
+    S.demoByUser = byUser;
     resetData();
     S.mode = 'demo';
     demoT = 0;
@@ -1107,11 +1274,11 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   }
   $('btnDemo').addEventListener('click', () => {
     if (demoTimer) stopDemo();
-    else { if (port) closePort(); startDemo(); }
+    else { if (port) closePort(); startDemo(true); }
   });
 
   // ---------------- housekeeping ----------------
-  setInterval(() => { if (S.tags.size) { renderTags(); renderDetail(); draw(); } }, 1000);   // packet ages, stale tags
+  setInterval(() => { if (S.tags.size) { renderTags(); renderDetail(); draw(); updateAlarm(); } }, 1000);   // packet ages, stale tags
   new ResizeObserver(() => draw()).observe($('mapBox'));
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   if (mq.addEventListener) mq.addEventListener('change', () => draw());

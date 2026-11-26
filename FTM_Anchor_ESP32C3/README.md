@@ -86,6 +86,8 @@ Example for a 6 × 5 m area:
 
 The page opens with demo data, so it can be shown without hardware. Connecting replaces the demo with the real tags. The anchor may restart when the page connects; that is normal.
 
+**Victim alert alarm:** when a tag raises a VICTIM ALERT, the page sounds a buzzer (three beeps every 1.5 s), shows a red banner with the tag, its position and LPI, glows red at the edges, flashes the browser tab title and pulses rings around the tag on the map. *Silence buzzer* stops the sound for the current alert (a new alert sounds again); *Sound on/off* turns the buzzer off altogether. Browsers only allow sound after one click on the page: pressing **Connect anchor** counts. Turn the laptop's volume up before the demo; switching *Sound* off and on again plays one test beep.
+
 ## 8. Troubleshooting
 
 | Symptom | Action |
