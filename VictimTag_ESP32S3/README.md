@@ -372,7 +372,7 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
    - the tag fits *measured = a × true + b* and prints it with its fit error; one point gives an offset only. A point at the same distance replaces the old one;
    - repeat for every anchor, then type `k list` to check them all. `k clear 2` clears one anchor, `k clear` all.
 6. **Check the accuracy.** Put the tag on a tape-measured spot. On the map (step 7), enter that x, y under **Check accuracy** and press *Set true spot*: it shows the error now, the average and the 95 % value, and the anchors table shows which anchor is more than 0.5 m off. Or type `13 <x> <y>` on the tag (test T13). Repeat at 2–3 spots.
-7. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first).
+7. **Map.** Plug any anchor into the laptop, open `BaseStation/VictimMap.html` in Chrome or Edge, press **Connect anchor** and pick its port (close the Arduino Serial Monitor first). To see the LPI and the sensors on the dashboard without any anchors, plug **the tag itself** in and pick its port instead: the map reads the tag's own report line (no position without anchors).
 
 **Localization on its own:** `LocTest_ESP32S3` runs only this localization (the same code, checked identical by `run_tag_tests.sh`) on a board with no sensors. Use it to calibrate and check the anchors before the sensors are ready, or to demonstrate localization by itself. Its calibration is kept in the same flash area, so after calibrating the tag board with it, this sketch starts already calibrated. See its README.
 

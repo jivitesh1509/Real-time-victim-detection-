@@ -243,7 +243,8 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
       <p class="eyebrow">VictimTag · command post</p>
       <h1>Live victim map</h1>
       <p class="how">Plug any FTM anchor into this computer with USB, press <b>Connect anchor</b> and pick its port.
-        Every tag in range appears with its position and Life Probability Index, updated every 2 seconds.</p>
+        Every tag in range appears with its position and Life Probability Index, updated every 2 seconds.
+        No anchors? Plug the tag itself in and connect to it: its LPI and sensors show the same way.</p>
     </div>
     <div class="controls">
       <span class="link demo" id="linkState"><span class="dot"></span><span id="linkText">Demo data</span></span>
@@ -401,7 +402,8 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   function diffEvents(node, prev, p) {
     if (!prev) {
       const where = hasFix(p) ? `, at x ${f2(p.x)} m, y ${f2(p.y)} m` : '';
-      log('info', node, `Heard via anchor A${p.via}${p.rssi ? ` (${p.rssi} dBm)` : ''}: ${isTestNode(node) ? 'position test, no sensors' : `${p.state}, LPI ${p.lpi}`}${where}`);
+      const how = p.usb ? 'Heard on USB' : `Heard via anchor A${p.via}${p.rssi ? ` (${p.rssi} dBm)` : ''}`;
+      log('info', node, `${how}: ${isTestNode(node) ? 'position test, no sensors' : `${p.state}, LPI ${p.lpi}`}${where}`);
       if (p.alert) log('alert', node, `VICTIM ALERT, LPI ${p.lpi}: ${compText(p.components)}`);
       return;
     }
@@ -431,9 +433,36 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
   }
 
   // ---------------- messages (serial and demo use the same path) ----------------
+  // The tag's own report line (the tag plugged straight into USB, no anchor
+  // needed), turned into the same form as an anchor's {"type":"tag"} line.
+  function fromTagReport(r) {
+    const comp = (r.lpi_presence > 0 ? 1 : 0) | (r.lpi_breathing > 0 ? 2 : 0) | (r.lpi_co2 > 0 ? 4 : 0) | (r.lpi_imu > 0 ? 8 : 0);
+    return {
+      type: 'tag', usb: true, via: 0, rssi: 0, node: r.node, seq: r.report, uptime_s: r.uptime_s, state: r.state,
+      lpi: +r.lpi || 0, components: comp, alert: !!r.alert, latched: false,
+      radar_ok: !!r.radar_ok, presence: !!r.radar_presence, breathing: !!r.breathing, target_m: +r.radar_dist_m || 0,
+      bpm: +r.breath_bpm || 0, co2_ok: !!r.co2_ok, co2_rise: !!r.co2_rise, co2_ppm: Math.round(+r.co2_ppm || 0),
+      temp_c: +r.temp_c || 0, rh: Math.round(+r.rh_pct || 0), imu_ok: !!r.imu_ok, imu_move: !!r.imu_movement,
+      vibration: !!r.vibration, shift: !!r.structural_shift, collapse: !!r.collapse,
+      loc: r.loc, x: +r.x_m || 0, y: +r.y_m || 0, err: +r.loc_err_m || 0, used: +r.loc_anchors || 0, anchors: [],
+    };
+  }
+  // How a packet reached this computer, for the detail card.
+  function linkText(p, age) {
+    return p.usb ? `tag on this computer's USB, ${ageText(age)}, report #${p.seq}`
+      : `via A${p.via}${p.rssi ? `, ${p.rssi} dBm` : ''}, ${ageText(age)}, packet #${p.seq}`;
+  }
   function handleMessage(m) {
     if (!m || typeof m !== 'object') return;
     const now = performance.now();
+    if (!m.type && typeof m.node === 'string' && 'report' in m && 'lpi' in m) {
+      m = fromTagReport(m);
+      if (S.usbTag !== m.node) {
+        S.usbTag = m.node;
+        setLink('on', `Connected to ${m.node} (tag on USB)`);
+        log('info', m.node, 'Tag connected straight to USB: LPI and sensors without anchors (position needs 3 anchors answering)');
+      }
+    }
     if (m.type === 'anchor') {
       const first = !S.base || S.base.id !== m.id;
       S.base = m;
@@ -607,7 +636,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
         h('dl', { class: 'facts' },
           h('dt', null, 'Position'), h('dd', null, pos),
           h('dt', null, 'Radio'), h('dd', { id: 'linkAge' }, isStale(t) ? `not heard for ${Math.round(age / 1000)} s`
-            : `via A${p.via}${p.rssi ? `, ${p.rssi} dBm` : ''}, ${ageText(age)}, packet #${p.seq}`)));
+            : linkText(p, age))));
       return;
     }
     if (p.alert) {
@@ -645,7 +674,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     const climate = p.co2_ok ? `${f1(p.temp_c)} °C, ${p.rh} % RH` : '—';
     const imu = !p.imu_ok ? 'not ready' : p.imu_move ? 'movement / knocks felt' : 'still';
     const age = performance.now() - t.lastMs;
-    const link = `via A${p.via}${p.rssi ? `, ${p.rssi} dBm` : ''}, ${ageText(age)}, packet #${p.seq}`;
+    const link = linkText(p, age);
     kids.push(h('dl', { class: 'facts' },
       h('dt', null, 'Position'), h('dd', null, pos),
       h('dt', null, 'Radar'), h('dd', null, radar),
@@ -695,7 +724,11 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
         h('td', null, m && m.rssi ? `${m.rssi} dBm` : '—'),
         h('td', { class: cls }, st));
     });
-    if (!rows.length) rows.push(h('tr', null, h('td', { colspan: '8', class: 'st-none' }, 'No anchors known yet. They appear with the first tag packet.')));
+    if (!rows.length) {
+      rows.push(h('tr', null, h('td', { colspan: '8', class: 'st-none' }, t && t.pkt.usb
+        ? 'The tag is plugged in directly, so its anchor list is not shown here: connect an anchor to see the anchors.'
+        : 'No anchors known yet. They appear with the first tag packet.')));
+    }
     $('anchorRows').replaceChildren(...rows);
   }
 
@@ -907,7 +940,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     $('linkText').textContent = text;
   }
   function resetData() {
-    S.tags.clear(); S.anchors.clear(); S.base = null; S.selected = null; S.warnedBase = false;
+    S.tags.clear(); S.anchors.clear(); S.base = null; S.selected = null; S.warnedBase = false; S.usbTag = null;
     logItems.length = 0;
     renderLog();
     renderAll();
@@ -935,7 +968,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     S.mode = 'serial';
     setLink('on', 'Connected');
     $('btnConnect').textContent = 'Disconnect';
-    log('info', '', 'Connected to the anchor on USB (115200 baud)');
+    log('info', '', 'Connected on USB (115200 baud): waiting for an anchor or a tag');
     readLoop();
   }
   async function readLoop() {
@@ -965,7 +998,7 @@ td.diff-bad { color: var(--warn); font-weight: 600; }
     if (line.startsWith('{')) {
       try { handleMessage(JSON.parse(line)); } catch (e) { /* partial line after connecting */ }
     } else if (line.includes('[FAULT]')) {
-      log('warn', '', line.replace(/^\[FAULT\]\s*/, 'Anchor: '));
+      log('warn', S.usbTag || '', line.replace(/^\[FAULT\]\s*/, S.usbTag ? '' : 'Anchor: '));
     }
   }
   async function closePort() {
