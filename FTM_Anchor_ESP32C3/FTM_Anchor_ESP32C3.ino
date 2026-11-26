@@ -5,7 +5,7 @@
  *  Department of EEE, The Oxford College of Engineering, Bengaluru (VTU)
  * ---------------------------------------------------------------------------
  *  Module     : Wi-Fi FTM anchor for the VictimTag (localization, Phase 3)
- *  Version    : 1.1 (buzzer on a victim alert)
+ *  Version    : 1.0
  *  Controller : ESP32-C3 SuperMini (any ESP32-C3 / S2 / S3 board works)
  *  IDE setup  : Board "ESP32C3 Dev Module", USB CDC On Boot "Enabled",
  *               Flash Size "4MB", Core Debug Level "None"
@@ -27,15 +27,9 @@
  *    pos 0 0 1.2          x, y and antenna height in metres
  *    ch 1                 Wi-Fi channel (must match LOC_CHANNEL in the tag)
  *    show                 print the settings
- *    buzz on | off | test buzzer on a victim alert (saved) / three test beeps
  *
  *  LED (GPIO 8): fast blink = not set up; short blink every 2 s = running;
  *  flash = tag packet received; rapid blink = a tag reports a VICTIM ALERT.
- *
- *  Buzzer (optional, any anchor): an active buzzer module on GPIO 10
- *  (VCC -> 3.3, GND -> G, I/O -> 10) beeps three times every 1.5 s while a
- *  tag reports a VICTIM ALERT. The BOOT button silences the current alert;
- *  a new alert sounds again. Without a buzzer nothing changes.
  * ===========================================================================
  */
 
@@ -61,10 +55,6 @@ static const bool     LED_ACTIVE_LOW        = true;
 static const uint32_t HEARTBEAT_MS          = 5000UL;           // {"type":"anchor"} status line
 static const uint32_t TAG_TIMEOUT_MS        = 10000UL;          // tag not heard this long -> "tag_lost" line
 static const uint32_t SERIAL_BAUD           = 115200;
-static const int      BUZZER_PIN            = 10;               // buzzer signal (a free GPIO: not 2, 8 or 9)
-static const bool     BUZZER_ACTIVE_LOW     = false;            // true for a "low level trigger" buzzer module
-static const uint16_t BUZZER_TONE_HZ        = 0;                // 0 = active buzzer (beeps by itself); 2700 for a passive one
-static const int      SILENCE_BUTTON_PIN    = 9;                // the SuperMini's BOOT button silences the buzzer
 // ======================== END OF USER CONFIGURATION ========================
 
 static const uint8_t LOC_MAX_ANCHORS = 6;      // = the tag's
@@ -133,7 +123,6 @@ struct AnchorConfig {
   uint8_t id;                        // 0 = not set up
   int16_t xCm, yCm, zCm;
   uint8_t channel;
-  uint8_t buzzer;                    // 1 = sound the buzzer on a victim alert
 };
 
 struct RxItem {
@@ -146,10 +135,9 @@ struct TagSeen {
   char     node[9];
   uint32_t lastMs;
   bool     alert, lostReported;
-  bool     silenced;                 // its current alert was silenced with the BOOT button
 };
 
-static AnchorConfig  g_cfg = {0, 0, 0, 120, DEFAULT_CHANNEL, 1};
+static AnchorConfig  g_cfg = {0, 0, 0, 120, DEFAULT_CHANNEL};
 static char          g_ssid[33];
 static QueueHandle_t g_rx = nullptr;
 static TagSeen       g_tags[4];
@@ -189,7 +177,6 @@ static void loadConfig() {
   g_cfg.yCm = p.getShort("y", 0);
   g_cfg.zCm = p.getShort("z", 120);
   g_cfg.channel = p.getUChar("ch", DEFAULT_CHANNEL);
-  g_cfg.buzzer = p.getUChar("bz", 1) ? 1 : 0;
   p.end();
   if (g_cfg.id > 9) g_cfg.id = 0;
   if (g_cfg.channel < 1 || g_cfg.channel > 13) g_cfg.channel = DEFAULT_CHANNEL;
@@ -203,7 +190,6 @@ static void saveConfig() {
   p.putShort("y", g_cfg.yCm);
   p.putShort("z", g_cfg.zCm);
   p.putUChar("ch", g_cfg.channel);
-  p.putUChar("bz", g_cfg.buzzer);
   p.end();
 }
 
@@ -219,9 +205,7 @@ static void printConfig() {
   Serial.printf("[ANCHOR] Wi-Fi \"%s\" on channel %u, FTM responder ON, MAC %s\n", g_ssid, (unsigned)g_cfg.channel,
                 WiFi.softAPmacAddress().c_str());
   Serial.println("[ANCHOR] Tag packets are printed as JSON lines (open VictimMap.html with this board on USB)");
-  Serial.printf("[ANCHOR] Buzzer on GPIO %d: %s on a victim alert (BOOT button silences it)\n", BUZZER_PIN,
-                g_cfg.buzzer ? "ON, beeps" : "OFF, silent");
-  Serial.println("[ANCHOR] Commands: id <1-9> | pos <x> <y> <height> | ch <1-13> | buzz on|off|test | show | h");
+  Serial.println("[ANCHOR] Commands: id <1-9> | pos <x> <y> <height> | ch <1-13> | show | h");
   Serial.println("================================================================");
 }
 
@@ -299,12 +283,9 @@ static void rememberTag(const RxItem &it, uint32_t now) {
   if (slot < 0) {
     slot = oldest;
     strcpy(g_tags[slot].node, node);
-    g_tags[slot].silenced = false;
   }
-  const bool alert = it.pkt.flags & RP_ALERT;
-  if (!alert) g_tags[slot].silenced = false;      // the next alert sounds again
   g_tags[slot].lastMs = now;
-  g_tags[slot].alert = alert;
+  g_tags[slot].alert = it.pkt.flags & RP_ALERT;
   g_tags[slot].lostReported = false;
 }
 
@@ -314,7 +295,6 @@ static void checkLostTags(uint32_t now) {
     if (t.node[0] == 0 || t.lostReported || now - t.lastMs < TAG_TIMEOUT_MS) continue;
     t.lostReported = true;
     t.alert = false;
-    t.silenced = false;
     Serial.printf("[TAG] %s not heard for %lu s\n", t.node, (unsigned long)((now - t.lastMs) / 1000UL));
     Serial.printf("{\"type\":\"tag_lost\",\"via\":%u,\"node\":\"%s\",\"age_s\":%lu}\n", (unsigned)g_cfg.id, t.node,
                   (unsigned long)((now - t.lastMs) / 1000UL));
@@ -343,64 +323,6 @@ static void updateLed(uint32_t now) {
   else led(now % 2000UL < 40UL);                                   // running
 }
 
-// ================= BUZZER =================
-static bool     g_buzzOn = false;      // buzzer sounding right now
-static uint32_t g_testUntilMs = 0;     // 'buzz test': beep until then
-
-static void buzzer(bool on) {
-  if (on == g_buzzOn) return;
-  g_buzzOn = on;
-  if (BUZZER_TONE_HZ > 0) {
-    if (on) tone(BUZZER_PIN, BUZZER_TONE_HZ);
-    else noTone(BUZZER_PIN);
-  } else {
-    digitalWrite(BUZZER_PIN, (on != BUZZER_ACTIVE_LOW) ? HIGH : LOW);
-  }
-}
-
-// A tag heard recently reports a VICTIM ALERT that was not silenced.
-static bool alertToSound(uint32_t now) {
-  for (int i = 0; i < 4; i++) {
-    const TagSeen &t = g_tags[i];
-    if (t.alert && !t.silenced && now - t.lastMs < TAG_TIMEOUT_MS) return true;
-  }
-  return false;
-}
-
-// Three 150 ms beeps every 1.5 s: the same rhythm as the map's buzzer.
-static bool beepNow(uint32_t ms) {
-  const uint32_t p = ms % 1500UL;
-  return p < 150UL || (p >= 250UL && p < 400UL) || (p >= 500UL && p < 650UL);
-}
-
-static void updateBuzzer(uint32_t now) {
-  // BOOT button: silence the alerts sounding now (debounced)
-  static bool pressed = false;
-  static uint32_t changedMs = 0;
-  const bool down = digitalRead(SILENCE_BUTTON_PIN) == LOW;
-  if (down != pressed && now - changedMs > 30UL) {
-    pressed = down;
-    changedMs = now;
-    if (pressed) {
-      bool any = (int32_t)(g_testUntilMs - now) > 0;
-      g_testUntilMs = now;
-      for (int i = 0; i < 4; i++) {
-        if (g_tags[i].alert && !g_tags[i].silenced) {
-          g_tags[i].silenced = true;
-          any = true;
-        }
-      }
-      if (any) Serial.println("[BUZZER] Silenced with the BOOT button - a new alert will sound again");
-    }
-  }
-  static bool sounding = false;
-  static uint32_t startMs = 0;
-  const bool want = (int32_t)(g_testUntilMs - now) > 0 || (g_cfg.buzzer && alertToSound(now));
-  if (want && !sounding) startMs = now;            // start the rhythm with a beep
-  sounding = want;
-  buzzer(sounding && beepNow(now - startMs));
-}
-
 // ================= COMMANDS =================
 static void runCommand(const char *cmd) {
   while (*cmd == ' ') cmd++;
@@ -427,21 +349,6 @@ static void runCommand(const char *cmd) {
       return;
     }
     g_cfg.channel = (uint8_t)iv;
-  } else if (strncmp(cmd, "buzz", 4) == 0) {
-    const char *arg = cmd + 4;
-    while (*arg == ' ') arg++;
-    if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-      g_cfg.buzzer = strcmp(arg, "on") == 0 ? 1 : 0;
-      saveConfig();
-      Serial.printf("[CMD] Buzzer %s (saved)\n", g_cfg.buzzer ? "ON: it beeps while a tag reports a victim alert"
-                                                              : "OFF: it stays silent");
-    } else if (strcmp(arg, "test") == 0) {
-      g_testUntilMs = millis() + 1500UL;
-      Serial.printf("[CMD] Buzzer test: three beeps on GPIO %d\n", BUZZER_PIN);
-    } else {
-      Serial.printf("[CMD] Buzzer is %s. Use: buzz on | buzz off | buzz test\n", g_cfg.buzzer ? "ON" : "OFF");
-    }
-    return;
   } else if (strcmp(cmd, "show") == 0 || strcmp(cmd, "h") == 0 || strcmp(cmd, "help") == 0) {
     printConfig();
     return;
@@ -482,9 +389,6 @@ static void handleSerial(uint32_t now) {
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   led(false);
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, (BUZZER_TONE_HZ == 0 && BUZZER_ACTIVE_LOW) ? HIGH : LOW);   // silent
-  pinMode(SILENCE_BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(SERIAL_BAUD);
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);           // never block when no laptop reads the USB port
@@ -508,7 +412,7 @@ void setup() {
 
   Serial.println();
   Serial.println("================================================================");
-  Serial.println("  VICTIMTAG FTM ANCHOR (ESP32-C3) v1.1");
+  Serial.println("  VICTIMTAG FTM ANCHOR (ESP32-C3) v1.0");
   printConfig();
   if (!apOk) Serial.println("[FAULT] Wi-Fi access point did not start - check the board selection and restart");
   if (!nowOk) Serial.println("[FAULT] ESP-NOW did not start - tag packets will not be received");
@@ -536,6 +440,5 @@ void loop() {
     heartbeat(now);
   }
   updateLed(now);
-  updateBuzzer(now);
   delay(5);
 }

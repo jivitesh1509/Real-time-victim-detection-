@@ -1,4 +1,4 @@
-# FTM Anchor — ESP32-C3 (v1.1)
+# FTM Anchor — ESP32-C3 (v1.0)
 
 **Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the fixed anchors of the localization system. The VictimTag (`VictimTag_ESP32S3`) measures its distance to each anchor with Wi-Fi FTM and works out where it is. Any anchor on USB also passes the tag's reports to the laptop map.
@@ -16,28 +16,7 @@
 
 - ESP32-C3 SuperMini (any ESP32-C3, -S2 or -S3 board works; the original ESP32 has no FTM and the sketch stops with an error)
 - USB-C cable for power and set-up. A phone power bank is enough in the field
-- No wiring needed. The blue LED on GPIO 8 shows the status
-- Optional: a buzzer that beeps on a victim alert (below)
-
-### Buzzer (optional, new in v1.1)
-
-Any anchor can sound a buzzer while a tag reports a **VICTIM ALERT**: three beeps every 1.5 s, the same rhythm as the map. Fit it to the base anchor beside the laptop, where the team stands. An anchor without a buzzer works exactly as before.
-
-| Buzzer | Wiring to the SuperMini |
-|---|---|
-| **3-pin active buzzer module** (easiest) | VCC → **3.3**, GND → **G**, I/O (or S) → **10** |
-| **Bare 5 V active buzzer + NPN transistor** (louder) | buzzer + → **5V**; buzzer − → transistor collector; emitter → **G**; GPIO **10** → 1 kΩ → base (S8050, BC547 or 2N2222: check its pin order) |
-
-- Use an **active** buzzer: it beeps by itself on DC (sealed back). A passive one (open back, green board visible) only clicks: set `BUZZER_TONE_HZ = 2700` at the top of the sketch.
-- Power the 3-pin module from **3.3**, not 5V: "low level trigger" modules powered at 5 V never switch off from a 3.3 V pin.
-- If the buzzer sounds **all the time** and goes quiet on a beep, the module is low-level triggered: set `BUZZER_ACTIVE_LOW = true` and upload again.
-- The **BOOT button** silences the current alert; a new alert sounds again. The LED keeps flickering while the alert lasts.
-
-| Command | What it does |
-|---|---|
-| `buzz test` | three beeps now: checks the wiring |
-| `buzz off` / `buzz on` | turn this anchor's buzzer off or on (saved; on by default) |
-| `buzz` | show whether it is on |
+- No wiring. The blue LED on GPIO 8 shows the status
 
 ## 3. Arduino IDE setup
 
@@ -60,7 +39,6 @@ Open the Serial Monitor and type:
 | `pos 0 0 1.2` | x, y and antenna height in metres, measured with a tape from one corner of the area |
 | `ch 1` | Wi-Fi channel (default 1). It must be the same on every anchor and on the tag (type `ch <n>` on the tag too) |
 | `show` | print the settings |
-| `buzz on` / `buzz off` / `buzz test` | buzzer on a victim alert (see section 2) |
 
 The anchor saves each setting and restarts under its new Wi-Fi name. A board that has no number yet advertises `VTA0_...`, which the tag ignores.
 
