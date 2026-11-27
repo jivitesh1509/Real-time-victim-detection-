@@ -255,7 +255,7 @@ Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>`
 | 3.3.12 | OK | 0 | 1,012,285 bytes (77 %) | 76,656 bytes |
 | 3.3.12, USB CDC On Boot | OK | 0 | 1,016,553 bytes (77 %) | 76,848 bytes |
 
-Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB app partition still has room. `FTM_Anchor_ESP32C3` builds with 0 warnings as well (ESP32C3 Dev Module, USB CDC On Boot: 711,504 bytes on 2.0.9, 978,871 bytes on 3.3.12).
+Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB app partition still has room. `FTM_Anchor_ESP32C3` v1.0.1 builds with 0 warnings as well (ESP32C3 Dev Module, USB CDC On Boot: 711,514 bytes on 2.0.9, 978,881 bytes on 3.3.12).
 
 **Software-in-the-loop simulation:**
 - `simulation/run_tag_tests.sh` checks that the tag's IMU configuration and engine are **byte-identical** to the validated MPU6050 module.

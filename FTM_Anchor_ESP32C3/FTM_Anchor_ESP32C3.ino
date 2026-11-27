@@ -5,7 +5,7 @@
  *  Department of EEE, The Oxford College of Engineering, Bengaluru (VTU)
  * ---------------------------------------------------------------------------
  *  Module     : Wi-Fi FTM anchor for the VictimTag (localization, Phase 3)
- *  Version    : 1.0
+ *  Version    : 1.0.1 (whole JSON lines on USB: larger send buffer)
  *  Controller : ESP32-C3 SuperMini (any ESP32-C3 / S2 / S3 board works)
  *  IDE setup  : Board "ESP32C3 Dev Module", USB CDC On Boot "Enabled",
  *               Flash Size "4MB", Core Debug Level "None"
@@ -389,6 +389,9 @@ static void handleSerial(uint32_t now) {
 void setup() {
   pinMode(LED_PIN, OUTPUT);
   led(false);
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  Serial.setTxBufferSize(4096);       // native USB: a whole tag line (~1 KB) fits; the 256-byte default cut it off
+#endif
   Serial.begin(SERIAL_BAUD);
 #if ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);           // never block when no laptop reads the USB port
@@ -412,7 +415,7 @@ void setup() {
 
   Serial.println();
   Serial.println("================================================================");
-  Serial.println("  VICTIMTAG FTM ANCHOR (ESP32-C3) v1.0");
+  Serial.println("  VICTIMTAG FTM ANCHOR (ESP32-C3) v1.0.1");
   printConfig();
   if (!apOk) Serial.println("[FAULT] Wi-Fi access point did not start - check the board selection and restart");
   if (!nowOk) Serial.println("[FAULT] ESP-NOW did not start - tag packets will not be received");

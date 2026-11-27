@@ -1,4 +1,4 @@
-# FTM Anchor — ESP32-C3 (v1.0)
+# FTM Anchor — ESP32-C3 (v1.0.1)
 
 **Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the fixed anchors of the localization system. The VictimTag (`VictimTag_ESP32S3`) measures its distance to each anchor with Wi-Fi FTM and works out where it is. Any anchor on USB also passes the tag's reports to the laptop map.
@@ -97,5 +97,6 @@ The page opens with demo data, so it can be shown without hardware. Connecting r
 | `[FAULT] Wi-Fi access point did not start` | Wrong board selected (choose ESP32C3 Dev Module), then restart |
 | No `[TAG]` lines | The tag must be running v1.1 or later (or `LocTest_ESP32S3`) with `LOC_ENABLED = true`, on the same channel |
 | The map cannot open the port | Close the Serial Monitor; use Chrome or Edge on a computer |
+| The Serial Monitor shows `[TAG]` lines but the map updates only now and then, or says "not heard" | The anchor runs v1.0, whose USB send buffer cut the long JSON lines short. Upload v1.0.1 or later to the anchor on USB (its `id`, `pos` and `ch` are kept) |
 
 The transmit power is set to 8.5 dBm (`ANCHOR_TX_POWER`). Many SuperMini boards have a poorly tuned antenna and lose Wi-Fi at full power. If yours is stable at a higher setting, raise it for more range.
