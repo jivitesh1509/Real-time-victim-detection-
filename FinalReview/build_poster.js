@@ -15,15 +15,18 @@ const OUT = path.join(HERE, 'Victim_Detection_Poster_A3.pptx');
 
 // ---------------------------------------------------------------- fill in
 const PHOTOS = {            // file names in assets/poster/, or null for a placeholder
-  tag: null,                // the assembled victim tag (top view)
-  anchor: null,             // one ESP32-C3 anchor on its stand / power bank (portrait)
+  tag: 'photo_tag.jpg',     // the assembled victim tag (frame from the team's demo video)
+  anchor: 'photo_anchor.jpg', // one ESP32-C3 anchor taped to a table leg (same video)
 };
-const HW = {                // hardware results, or null for an amber "fill in" box
-  tests: null,              // e.g. '12/13'  validation tests T1-T13 passed ('s' summary)
-  victim: null,             // e.g. '5/5'    full-victim trials (test 10) that raised the alert
-  empty: null,              // e.g. '0/5'    false alarms in empty-scene trials (test 1)
-  posErr: null,             // e.g. '0.6 m'  position error at a tape-measured spot (Check accuracy)
-};
+// Hardware results [big, label]: read from the event log in the team's demo video (27-11-2026 run).
+// A null big value is drawn as an amber "fill in" box.
+const HW = [
+  ['2', 'VICTIM ALERTs, both at LPI 85'],
+  ['4 s', 'from the third sign of life to the alert'],
+  ['4/4', 'anchors answering, all used in the fix'],
+  ['±1.5–2 m', 'position ±, anchors not yet calibrated'],
+];
+const DASHBOARD = ['dashboard_real_alert.jpg', 1512, 640];   // frame of the live alert in the demo video
 
 // ---------------------------------------------------------------- style
 const W = 11.69, H = 16.54;                 // A3 portrait, inches
@@ -177,12 +180,12 @@ const MY = PY + 0.62, MH = 2.0, DESC_Y = MY + MH + 0.1, DESC_H = PY + PH - DESC_
 const desc = (i, runs) => txt(runs, { x: PX[i] + 0.16, y: DESC_Y, w: PWS[i] - 0.32, h: DESC_H, fontSize: 10 });
 // stage 1: the tag
 photo('tag', 'assembled victim tag (top view)', PX[0] + 0.14, MY, PWS[0] - 0.28, MH);
-desc(0, [{ text: 'ESP32-S3 + ' }, { text: '24 GHz radar', options: { bold: true } }, { text: ' (LD2410C), ' },
+desc(0, [{ text: 'Our prototype: ESP32-S3 + ' }, { text: '24 GHz radar', options: { bold: true } }, { text: ' (LD2410C), ' },
   { text: 'CO₂ sensor', options: { bold: true } }, { text: ' (SCD40) and ' }, { text: 'IMU', options: { bold: true } },
   { text: ' (MPU6050). Scores signs of life 10× a second.' }]);
 // stage 2: a small native diagram + the anchor photo
 {
-  const x = PX[1] + 0.14, dw = 1.9, y = MY, h = MH;
+  const x = PX[1] + 0.14, dw = 1.62, y = MY, h = MH;
   rect(x, y, dw, h, { fill: CARD, r: 0.08, name: 'ftm_diagram_area' });
   const rx = x + 0.34, ry = y + 0.34, rw = dw - 0.68, rh = h - 0.68;
   rect(rx, ry, rw, rh, { fill: WHITE, line: '8C99A8', lw: 1, round: false, name: 'ftm_room' });
@@ -198,13 +201,13 @@ desc(0, [{ text: 'ESP32-S3 + ' }, { text: '24 GHz radar', options: { bold: true 
   txt('tag', { x: tag[0] - 0.25, y: tag[1] + 0.12, w: 0.5, h: 0.2, fontSize: 9, bold: true, color: RED, align: 'center' });
   photo('anchor', 'one anchor (ESP32-C3)', x + dw + 0.1, y, PWS[1] - 0.28 - dw - 0.1, h);
 }
-desc(1, [{ text: '4 ESP32-C3 anchors', options: { bold: true } }, { text: ' at the corners. The tag times Wi-Fi round trips to each (802.11mc ' },
-  { text: 'FTM', options: { bold: true } }, { text: ') and solves its own x, y.' }]);
+desc(1, [{ text: '4 ESP32-C3 anchors', options: { bold: true } }, { text: ' at the corners (here on a table leg). The tag times Wi-Fi round trips (802.11mc ' },
+  { text: 'FTM', options: { bold: true } }, { text: ') and solves its x, y.' }]);
 // stage 3: the dashboard
-imageContain(A('poster', 'dashboard_alert.png'), 2664, 1320, PX[2] + 0.12, MY, PWS[2] - 0.24, MH, 'Live map with a victim alert');
-desc(2, [{ text: 'Any anchor on USB relays the tag\'s packets to a laptop: live position, LPI and a ' },
+imageContain(A('poster', DASHBOARD[0]), DASHBOARD[1], DASHBOARD[2], PX[2] + 0.12, MY, PWS[2] - 0.24, MH, 'Live map during a victim alert, from our demo');
+desc(2, [{ text: 'Our live run: an anchor on USB relays the tag\'s packets to a laptop, and the map raises a ' },
   { text: 'red VICTIM ALERT with a buzzer', options: { bold: true, color: RED } },
-  { text: '. (Simulated data shown.)', options: { color: MUTED } }]);
+  { text: ' at LPI 85 (radar + CO₂ + knocks).' }]);
 
 // ================================================================ ROW C: LPI | false alarms
 const CY = PY + PH + GAPY, CH = 2.95;
@@ -302,10 +305,8 @@ heading('results', 'Results', X2 + 0.18, DY + 0.13, COL - 0.3);
     ['0/12', 'breath puffs counted as a CO₂ rise'],
     ['2.23→0.13', 'm position error, before → after calibration']].forEach(([b, t], i) =>
     stat(X2 + 0.18 + i * (cwid + 0.1), DY + 0.8, 0.82, b, t, false));
-  label('ON HARDWARE', 'our test runs', DY + 1.68);
-  [[HW.tests, 'validation tests passed (T1–T13)'], [HW.victim, 'full-victim trials with an alert'],
-    [HW.empty, 'false alarms in empty-scene trials'], [HW.posErr, 'position error at a measured spot']].forEach(([v, t], i) =>
-    stat(X2 + 0.18 + i * (cwid + 0.1), DY + 1.88, 0.68, v || '__', t, !v));
+  label('ON HARDWARE', 'our live run, from the dashboard event log', DY + 1.68);
+  HW.forEach(([v, t], i) => stat(X2 + 0.18 + i * (cwid + 0.1), DY + 1.88, 0.68, v || '__', t, !v));
 }
 
 // ================================================================ ROW E: limitations | future
@@ -316,7 +317,7 @@ bullets([
   'The radar sees 3 m, not through thick concrete: the tag goes into the void.',
   'Breathing from a low-cost radar is experimental; alerts never rely on it.',
   'CO₂ takes 1–6 min and cannot tell rescuers from a victim.',
-  'Position is 2D and needs anchor calibration; tested mostly in simulation.',
+  'Position is 2D, ±1.5–2 m before anchor calibration; tested indoors so far.',
 ], { x: X1 + 0.2, y: EY + 0.56, w: COL - 0.36, h: EH - 0.6, fontSize: 10, paraSpaceAfter: 1 });
 
 rect(X2, EY, COL, EH, { fill: CARD, name: 'future_card' });
