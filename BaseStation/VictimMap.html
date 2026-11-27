@@ -1106,7 +1106,7 @@ body.alarm::after {
     $('linkText').textContent = text;
   }
   function resetData() {
-    S.tags.clear(); S.anchors.clear(); S.base = null; S.selected = null; S.warnedBase = false; S.usbTag = null;
+    S.tags.clear(); S.anchors.clear(); S.base = null; S.selected = null; S.warnedBase = false; S.usbTag = null; S.cutLines = 0;
     logItems.length = 0;
     renderLog();
     renderAll();
@@ -1160,9 +1160,24 @@ body.alarm::after {
     }
     await closePort();
   }
+  // A tag line that starts right but does not parse was cut short on its way over USB: the anchor runs
+  // v1.0, whose 256-byte USB send buffer dropped the rest of each ~1 KB line. Say so instead of staying silent.
+  function noteCutLine() {
+    S.cutLines = (S.cutLines || 0) + 1;
+    if (S.cutLines !== 2) return;
+    const msg = 'Tag packets reach the anchor, but its lines arrive cut short over USB, so the map cannot read them. ' +
+      'The anchor on USB runs the old code (v1.0): upload FTM_Anchor_ESP32C3 v1.0.1 to it (its id and pos are kept), then connect again.';
+    showError(msg);
+    log('warn', '', msg);
+  }
   function handleLine(line) {
     if (line.startsWith('{')) {
-      try { handleMessage(JSON.parse(line)); } catch (e) { /* partial line after connecting */ }
+      let m;
+      try { m = JSON.parse(line); } catch (e) {
+        if (line.startsWith('{"type":"tag"')) noteCutLine();   // else: the partial first line after connecting
+        return;
+      }
+      try { handleMessage(m); } catch (e) { console.warn('VictimMap: message not shown', e, m); }
     } else if (line.includes('[FAULT]')) {
       log('warn', S.usbTag || '', line.replace(/^\[FAULT\]\s*/, S.usbTag ? '' : 'Anchor: '));
     }
