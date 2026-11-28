@@ -58,7 +58,7 @@
       <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s1)"></span>Presence</td><td class="n">+40</td><td>person at one spot ≤ 3 m for 10 s</td></tr>
       <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s2)"></span>Breathing</td><td class="n">+15</td><td>rhythm 8–40 /min (experimental)</td></tr>
       <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s3)"></span>CO₂ rise</td><td class="n">+25</td><td>≥ 15 ppm/min for 60 s, +30 ppm</td></tr>
-      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s4)"></span>IMU</td><td class="n">+20</td><td>tap pattern or body movement</td></tr>
+      <tr><td style="white-space:nowrap"><span class="sw" style="background:var(--s4)"></span>IMU</td><td class="n">+20</td><td>2 tap groups in 30 s, or body movement</td></tr>
     </table>
     <div class="bar"><i style="flex:40;background:var(--s1)"></i><i style="flex:15;background:var(--s2)"></i><i style="flex:25;background:var(--s3)"></i><i style="flex:20;background:var(--s4)"></i></div>
     <div class="scale"><span style="left:0;transform:none">0</span><span style="left:60%">60 hold</span><span style="left:75%">75 alert</span><span style="left:100%;transform:translateX(-100%)">100</span></div>
@@ -91,8 +91,8 @@
       <tr><td>Rescuers placing the tag</td><td>IMU detects handling (rotation &gt; 1 s, fast turn, fall); 60 s hold-off; old evidence must keep growing</td><td>IMU + Fusion</td><td>T2, X3</td></tr>
       <tr><td>People walking past</td><td>Presence needs 10 s at one spot; moved &gt; 1.2 m = walker; a CO₂ rise near walkers counts only if still rising 60 s after their breath clears</td><td>Radar + Fusion</td><td>T3, X2</td></tr>
       <tr><td>Rescuer standing still</td><td>Radar alone gives 55 at most: a second, physically different sensor is always needed</td><td>Fusion</td><td>X1, T4</td></tr>
-      <tr><td>Breath on the CO₂ sensor</td><td>Jump ≥ 100 ppm between two 5 s readings = puff; CO₂ blocked 2 min; real rise must last 60 s and add 30 ppm</td><td>CO₂ detector</td><td>T6</td></tr>
-      <tr><td>Machinery / vibrating phone</td><td>Vibration recognised; knocks paused; radar ignored during it and until the target is seen again for 10 s</td><td>IMU + Fusion</td><td>T9, X4</td></tr>
+      <tr><td>Breath on the CO₂ sensor</td><td>Jump ≥ 60 ppm (or ≥ 30 ppm with a humidity jump) between two 5 s readings = puff; CO₂ blocked 2 min; real rise must last 60 s and add 30 ppm</td><td>CO₂ detector</td><td>T6</td></tr>
+      <tr><td>Machinery / vibrating phone</td><td>Vibration recognised; knocks paused; tap groups within 10 s after it ignored; radar ignored during it and until the target is seen again for 10 s</td><td>IMU + Fusion</td><td>T9, X4</td></tr>
       <tr><td>Footsteps, handling</td><td>A knock must be sharp, high-frequency, fast-decaying, with a human rhythm; footsteps are soft slow thumps</td><td>IMU knock tests</td><td>X5</td></tr>
       <tr><td>CO₂ drift</td><td>15 ppm/min for 60 s is 50–100× faster than natural drift</td><td>CO₂ detector</td><td>T1</td></tr>
       <tr><td>Sensor drop-out</td><td>Radar silent 2 s = fault: old evidence dropped, auto-recovery; CO₂ and IMU keep running</td><td>Fault handling</td><td>T12</td></tr>
@@ -107,11 +107,11 @@
       <div><b>Why a 60 s hold-off?</b>Rescuers placing the tag are right next to it. 60 s lets them step away; handling restarts it.</div>
       <div><b>An unconscious victim?</b>Presence 40 + breathing 15 + CO₂ 25 = 80: alert without any movement (X7).</div>
       <div><b>A rescuer standing still?</b>Radar gives 55 at most, so no alert (X1).</div>
-      <div><b>Breath puff vs victim?</b>A puff jumps 100+ ppm in one reading and decays; a void fills slowly and steadily (T6).</div>
+      <div><b>Breath puff vs victim?</b>A puff jumps 60+ ppm (or 30+ ppm with humidity) in one reading and decays; a void fills slowly and steadily (T6).</div>
       <div><b>Why 15 ppm/min?</b>A resting adult raises CO₂ about 300 ppm/min per m³, so ≈ 15 ppm/min in a 20 m³ void. Covers voids up to ~20 m³.</div>
       <div><b>If a sensor fails?</b>Detected in seconds (radar 2 s, CO₂ 15 s), its evidence dropped, it reconnects itself; the others continue.</div>
       <div><b>How good is breathing?</b>Experimental. Simulation: 16/16 rates within 0.1 /min, 36/36 with knocking. Only 15 points; no alert depends on it.</div>
-      <div><b>How do you know it works?</b>20/20 scenarios through the firmware’s own code, 62 + 96 unit tests, and the 12 hardware validation tests.</div>
+      <div><b>How do you know it works?</b>20/20 scenarios through the firmware’s own code, 71 + 96 unit tests, and the 12 hardware validation tests.</div>
       <div><b>Range and speed?</b>Radar 3 m. CO₂ rise found in ~1 min (small void) to ~6 min (17 m³). Alert 3 s after LPI ≥ 75.</div>
       <div><b>Two weaknesses you found?</b>Rescuers’ CO₂ counted through sensor lag; vibration-made radar presence lingered. Both fixed (X3, X4).</div>
       <div><b>What next?</b>Wi-Fi FTM position (4 anchors) on a live map. Next: LoRa uplink and cloud dashboard.</div>
@@ -120,7 +120,7 @@
 
   <section class="full">
     <h2>6 · Key numbers</h2>
-    <p class="strip">Range <b>3 m</b> · presence <b>10 s, 80 %</b> · walker <b>&gt; 1.2 m</b> · still person held <b>2 min</b> · breathing window <b>32 s at 5 Hz</b> · CO₂ rise <b>15 ppm/min for 60 s, +30 ppm</b> · puff <b>≥ 100 ppm → 2 min block</b> · CO₂ after passers-by <b>120 s + 60 s</b> · hold-off / settling <b>60 s / 15 s</b> · IMU <b>500 Hz</b> · shift / fall <b>5° / 80 ms</b> · alert <b>75 for 3 s, hold 60, clear 30 s</b></p>
+    <p class="strip">Range <b>3 m</b> · presence <b>10 s, 80 %</b> · walker <b>&gt; 1.2 m</b> · still person held <b>2 min</b> · breathing window <b>32 s at 5 Hz</b> · CO₂ rise <b>15 ppm/min for 60 s, +30 ppm</b> · puff <b>≥ 60 ppm → 2 min block</b> · taps <b>2 groups in 30 s</b> · CO₂ after passers-by <b>120 s + 60 s</b> · hold-off / settling <b>60 s / 15 s</b> · IMU <b>500 Hz</b> · shift / fall <b>5° / 80 ms</b> · alert <b>75 for 3 s, hold 60, clear 30 s</b></p>
     <p class="strip" style="color:var(--muted);margin-top:2pt">Simulation proves the logic; the hardware tests T1–T12 are the acceptance evidence. Demo IDs refer to the LPI Simulator · VictimTag_ESP32S3 v1.0</p>
   </section>
 </div>

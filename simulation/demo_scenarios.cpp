@@ -62,6 +62,8 @@ static const char *tagReasonName(TagReason r) {
     case TR_WEAK_RISE: return "WEAK_RISE";
     case TR_PASSERBY: return "PASSERBY";
     case TR_HANDLED: return "HANDLED";
+    case TR_TAP_GROUP: return "TAP_GROUP";
+    case TR_TAP_VIBRATION: return "TAP_VIBRATION";
     default: return "";
   }
 }
@@ -345,12 +347,16 @@ static RunResult runScenario(const DemoScene &sc) {
     in.imuPatterns = st.patterns;
     in.imuBodyMovements = st.bodyMovements;
     in.imuTaps = st.taps;
+    in.imuTapFlag = st.tapFlag;
+    in.imuBodyFlag = st.bodyFlag;
     in.radarValid = radarOk;
     in.radarPresence = radarOk && rs.presence;
     in.radarBreathing = radarOk && rs.breathing;
     in.radarHeld = rs.presenceHeld;
     in.radarPasserBySeen = rs.passerBySeen;
     in.radarLastPasserByMs = rs.lastPasserByMs;
+    in.radarMovedSeen = rs.movedSeen;
+    in.radarLastMovedMs = rs.lastMovedMs;
     in.co2Valid = cs.ready;
     in.co2Accumulation = cs.accumulation;
     in.co2RiseStartMs = cs.riseStartMs;
@@ -532,7 +538,7 @@ static std::vector<DemoScene> buildScenarios() {
 
   v.push_back({"T6", "false", "Rescuer breath puff", "No alert - puff rejected",
                "A rescuer leans in, exhales once onto the CO2 sensor, then steps back.",
-               "A breath puff makes the reading jump 100+ ppm between two readings and then decay. A void filled by a victim "
+               "A breath puff makes the reading jump 60+ ppm between two readings and then decay. A void filled by a victim "
                "never jumps like that, so the puff blocks CO2 evidence for 2 minutes and is never counted.",
                120, 0, 106, imuStill,
                [](double t, RadarSim &s, RadarFrame &f) {
@@ -547,24 +553,28 @@ static std::vector<DemoScene> buildScenarios() {
                [](const Outcome &o) { return o.puffs >= 1 && o.co2Rises == 0 && o.alerts == 0 && o.maxLpi == 0; }});
 
   {
-    const std::vector<Knock> ks = groups(5.0, 100, 1, 4, 0.5, 0.2, 107);
-    v.push_back({"T7", "victim", "Victim tapping", "LPI 20 - tap pattern confirmed",
-                 "Someone knocks firmly on the surface 15-30 cm from the tag, 4 times at 2 knocks per second.",
-                 "The IMU confirms a tap pattern (3+ sharp knocks with a human rhythm) and gives +20. Alone it cannot alert.",
+    const std::vector<Knock> ks = groups(5.0, 6, 2, 4, 0.5, 0.2, 107);
+    v.push_back({"T7", "victim", "Victim tapping", "LPI 20 - two tap groups confirmed",
+                 "Someone knocks firmly on the surface 15-30 cm from the tag, 4 times at 2 knocks per second, pauses, "
+                 "and knocks 4 times again.",
+                 "The IMU confirms each tap pattern (3+ sharp knocks with a human rhythm). The first group alone could be a "
+                 "bumped table, so the +20 comes with the second group. Alone it cannot alert.",
                  20, 0, 107, [ks](double t, Truth &tr) { addKnocks(ks, t, tr); }, empty, co2Ambient,
-                 {{5, 7, "victim", "4 firm knocks, 2 per second"}},
-                 [](const Outcome &o) { return o.patterns >= 1 && o.maxLpi == 20 && o.alerts == 0; }});
+                 {{5, 7, "victim", "4 firm knocks, 2 per second"}, {11, 13, "victim", "Pause, then 4 knocks again"}},
+                 [](const Outcome &o) { return o.patterns >= 2 && o.maxLpi == 20 && o.alerts == 0; }});
   }
   {
     std::mt19937 rng(108);
-    const std::vector<Knock> ks = knockTrain(5.0, 18, 1.0 / 6.0, 0.3, rng, 100, 250, 0.12);
+    std::vector<Knock> ks = knockTrain(5.0, 18, 1.0 / 6.0, 0.3, rng, 100, 250, 0.12);
+    const std::vector<Knock> ks2 = knockTrain(12.0, 18, 1.0 / 6.0, 0.3, rng, 100, 250, 0.12);
+    ks.insert(ks.end(), ks2.begin(), ks2.end());
     v.push_back({"T8", "victim", "Fast knocking (frightened victim)", "LPI 20 - pattern, not vibration",
-                 "A frightened victim knocks rapidly: 6 knocks per second for 3 s.",
+                 "A frightened victim knocks rapidly: 6 knocks per second for 3 s, stops, and does it again.",
                  "Fast human knocking has uneven timing and force, so it is confirmed as a tap pattern and not mistaken for "
-                 "machine vibration.",
+                 "machine vibration. The second burst makes the +20 count.",
                  20, 0, 108, [ks](double t, Truth &tr) { addKnocks(ks, t, tr); }, empty, co2Ambient,
-                 {{5, 8, "victim", "Rapid knocking, 6 per second"}},
-                 [](const Outcome &o) { return o.patterns >= 1 && o.vibrations == 0 && o.alerts == 0; }});
+                 {{5, 8, "victim", "Rapid knocking, 6 per second"}, {12, 15, "victim", "Again after a pause"}},
+                 [](const Outcome &o) { return o.patterns >= 2 && o.vibrations == 0 && o.maxLpi == 20 && o.alerts == 0; }});
   }
   v.push_back({"T9", "false", "Ambient vibration rejection", "No alert - vibration is not knocking",
                "A vibrating phone (or a small motor) touches the surface near the tag for 9 s.",

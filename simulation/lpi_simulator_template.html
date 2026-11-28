@@ -458,7 +458,10 @@ __DEMO_DATA__
         if (reason === "SHORT_RISE") return ["reject", "[CO2-REJECT] CO2 rise lasted only " + fmt(v1, 0) + " s (+" + fmt(v2, 0) + " ppm) - not counted", "A victim's CO₂ keeps rising for minutes."];
         return ["reject", "[CO2-REJECT] CO2 rose for " + fmt(v1, 0) + " s but only by " + fmt(v2, 0) + " ppm, or was decaying - not counted", ""];
       case "CO2_BAND": return ["info", "[CO2] Environment band changed (" + fmt(v1, 0) + " ppm)", ""];
-      case "FUSION_IGNORED": return ["reject", "[FUSION] CO2 rise on hold: a person passed the tag " + fmt(v1, 0) + " s ago (their breath)", "It counts only if CO₂ is still rising " + C.co2SustainS + " s after their breath has cleared."];
+      case "FUSION_IGNORED":
+        if (reason === "TAP_GROUP") return ["reject", "[FUSION] Tap group " + n + " - the IMU points need another group (pause, then tap again)", "One group of knocks could be a bumped table or a machine; a victim keeps signalling."];
+        if (reason === "TAP_VIBRATION") return ["reject", "[FUSION] Tap group ignored: vibration ended " + fmt(v1, 1) + " s ago", "Knocks right after machinery are not trusted."];
+        return ["reject", "[FUSION] CO2 rise on hold: people passed or moved near the tag " + fmt(v1, 0) + " s ago (their breath)", "It counts only if CO₂ is still rising " + C.co2SustainS + " s after their breath has cleared."];
       case "ALERT_ON": {
         const parts = SERIES.filter((s) => v1 & s.bit).map((s) => s.name.toLowerCase()).join(" + ");
         return ["alert", "[ALERT] *** VICTIM ALERT *** LPI " + n + " / 100 (" + parts + ")", "Independent sensors agree and the LPI held ≥ " + C.alert + " for " + C.confirmS + " s."];
@@ -947,7 +950,7 @@ __DEMO_DATA__
     ["Rescuers placing the tag", "The IMU feels the tag being handled. Scoring starts only 60 s after it comes to rest, and anything seen before arming needs fresh evidence afterwards.", "IMU + Fusion hold-off", ["T2", "X3"]],
     ["People walking past", "Presence needs a target that stays in one place for 10 s. A target that moves more than 1.2 m or leaves within seconds is a passer-by, and a CO₂ rise near passers-by is put on hold.", "Radar tracking + Fusion", ["T3", "X2"]],
     ["A rescuer standing still in front", "Looks like a victim to the radar, but the radar can give at most 55. A second, independent sensor is required for an alert.", "Fusion (no single sensor reaches 75)", ["X1", "T4"]],
-    ["Breath on the CO₂ sensor", "A jump of 100+ ppm between two readings is a puff and blocks CO₂ for 2 minutes. A real rise must be sustained for 60 s and add 30 ppm.", "CO₂ detector", ["T6"]],
+    ["Breath on the CO₂ sensor", "A jump of 60+ ppm between two readings (or 30+ ppm with a humidity jump) is a puff and blocks CO₂ for 2 minutes. A real rise must be sustained for 60 s and add 30 ppm.", "CO₂ detector", ["T6"]],
     ["Machinery or a vibrating phone", "Continuous vibration is recognised: knocks are paused, and the radar is ignored during and just after it.", "IMU vibration + Fusion", ["T9", "X4"]],
     ["Footsteps and handling", "Knocks must be sharp, high-frequency and quickly decaying with a human rhythm. Footsteps are soft, slow thumps.", "IMU knock tests", ["X5"]],
     ["A sensor dropping out", "A radar silent for 2 s is declared faulty and its evidence dropped, so no stale points remain. It recovers on its own.", "Radar fault handling", ["T12"]],

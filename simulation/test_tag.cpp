@@ -831,11 +831,141 @@ static void testFusion() {
   }
 }
 
+// v1.3: false alarms seen on hardware in a crowded demo room - one group of
+// knocks from a bumped table or a machine, a softer breath puff, and the
+// breath of several people moving around the tag.
+static void testHardening() {
+  printf("\n=== v1.3 false-alarm hardening ===\n");
+  char d[200];
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuMovement = true; r.in.imuTapFlag = true; r.in.imuPatterns = 1;   // one tap group
+    r.run(5);
+    FusionStatus a = r.st();
+    r.run(10);
+    r.in.imuPatterns = 2;                                                   // a second group 15 s later
+    r.run(2);
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "one group: IMU %u (waiting %d, %d messages); second group: IMU %u", a.imuPts, a.imuWaitingTaps,
+             countEv(TEV_FUSION_IGNORED, TR_TAP_GROUP), b.imuPts);
+    check(a.imuPts == 0 && a.imuWaitingTaps && countEv(TEV_FUSION_IGNORED, TR_TAP_GROUP) == 1 && b.imuPts == LPI_IMU_MOVEMENT,
+          "V13  one tap group gives nothing; a second within 30 s gives +20", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuMovement = true; r.in.imuTapFlag = true; r.in.imuPatterns = 1;
+    r.run(40);
+    r.in.imuPatterns = 2;                                                   // 40 s apart: two single groups
+    r.run(2);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "IMU %u, group messages %d", a.imuPts, countEv(TEV_FUSION_IGNORED, TR_TAP_GROUP));
+    check(a.imuPts == 0 && countEv(TEV_FUSION_IGNORED, TR_TAP_GROUP) == 2, "V13  two groups 40 s apart do not pair", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuVibration = true; r.run(3); r.in.imuVibration = false;          // a machine runs for 3 s
+    r.run(5);
+    r.in.imuMovement = true; r.in.imuTapFlag = true; r.in.imuPatterns = 1; r.run(3);
+    r.in.imuPatterns = 2; r.run(2);                                         // both groups < 10 s after it
+    FusionStatus a = r.st();
+    const int ignored = countEv(TEV_FUSION_IGNORED, TR_TAP_VIBRATION);
+    r.run(10);
+    r.in.imuPatterns = 3; r.run(3);
+    r.in.imuPatterns = 4; r.run(2);                                         // after 10 s of quiet
+    FusionStatus b = r.st();
+    snprintf(d, sizeof d, "just after vibration: IMU %u, ignored %d; after quiet: IMU %u", a.imuPts, ignored, b.imuPts);
+    check(a.imuPts == 0 && ignored == 2 && b.imuPts == LPI_IMU_MOVEMENT, "V13  tap groups within 10 s of vibration are ignored", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuMovement = true; r.in.imuTapFlag = true; r.in.imuPatterns = 1;
+    r.run(5);
+    r.in.imuVibration = true; r.run(2); r.in.imuVibration = false;          // vibration 5 s after the group
+    r.run(12);
+    r.in.imuPatterns = 2; r.run(2);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "IMU %u after a group, vibration, then one more group", a.imuPts);
+    check(a.imuPts == 0, "V13  vibration cancels the tap group just before it", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.imuMovement = true; r.in.imuBodyFlag = true; r.in.imuBodyMovements = 1;
+    r.run(2);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "IMU %u", a.imuPts);
+    check(a.imuPts == LPI_IMU_MOVEMENT, "V13  slow body movement still counts at once", d);
+  }
+  {
+    g_ev.clear(); FusionRun r; r.f.setEventHandler(onTagEvent);
+    r.run(65);
+    r.in.radarPresence = true;
+    r.in.radarMovedSeen = true; r.in.radarLastMovedMs = r.t;          // people moving around the tag
+    r.run(20);
+    r.in.co2Accumulation = true; r.in.co2RiseStartMs = r.t - 10000;
+    r.run(90);
+    FusionStatus a = r.st();
+    snprintf(d, sizeof d, "CO2 pts %u, suppressed %d, LPI %u", a.co2Pts, a.co2Suppressed, a.lpi);
+    check(a.co2Pts == 0 && a.co2Suppressed && a.lpi == 40, "V13  CO2 rise while people move near the tag is held", d);
+  }
+  {
+    Co2Detector c1; uint32_t t = 0;
+    for (int i = 0; i < 20; i++) c1.addSample(430, 26.0f, 60.0f, t += 5000);
+    c1.addSample(500, 26.0f, 60.0f, t += 5000);                            // +70 ppm in one reading
+    Co2Status a; c1.getStatus(t, a);
+    Co2Detector c2; t = 0;
+    for (int i = 0; i < 20; i++) c2.addSample(430, 26.0f, 60.0f, t += 5000);
+    c2.addSample(470, 26.0f, 63.5f, t += 5000);                            // +40 ppm with +3.5 %RH
+    Co2Status b; c2.getStatus(t, b);
+    Co2Detector c3; t = 0;
+    for (int i = 0; i < 20; i++) c3.addSample(430, 26.0f, 60.0f, t += 5000);
+    c3.addSample(470, 26.0f, 60.5f, t += 5000);                            // +40 ppm, humidity steady
+    Co2Status c; c3.getStatus(t, c);
+    snprintf(d, sizeof d, "+70 ppm: puff %d | +40 ppm +3.5 %%RH: puff %d | +40 ppm alone: puff %d", (int)a.puffs, (int)b.puffs,
+             (int)c.puffs);
+    check(a.puffs == 1 && a.puffRecent && b.puffs == 1 && c.puffs == 0, "V13  breath puff: 60+ ppm jump, or 30+ ppm with a humidity jump", d);
+  }
+  {
+    // a victim's void: CO2 +60 ppm/min and humidity creeping up 0.1 %RH per reading
+    g_ev.clear(); Co2Sim s(140); Co2Detector det; det.setEventHandler(onTagEvent);
+    double sensed = 430, rh = 70;
+    uint32_t t = 0;
+    for (int k = 0; k < 120; k++) {
+      t += 5000;
+      const double truth = t < 60000 ? 430.0 : 430.0 + 60.0 * (t - 60000) / 60000.0;
+      sensed += (truth - sensed) * (5.0 / 60.0);
+      rh = fmin(rh + 0.1, 95.0);
+      det.addSample((uint16_t)(sensed + 6.0 * s.n01(s.rng) + 0.5), 26.0f, (float)rh, t);
+    }
+    const TagEvent *on = firstEv(TEV_CO2_RISE_ON);
+    Co2Status st; det.getStatus(t, st);
+    snprintf(d, sizeof d, "accumulation %s at %.0f s, puffs %d", on ? "found" : "NOT found", on ? on->timeMs / 1000.0 : -1.0, (int)st.puffs);
+    check(on && on->timeMs <= 240000 && st.puffs == 0, "V13  victim void with slowly rising humidity still detected, no puff", d);
+  }
+  {
+    // a confirmed person who moves 1.5 m marks "people moving", not a passer-by
+    g_ev.clear(); RadarSim s3(602); RadarRun r3; r3.det.setEventHandler(onTagEvent);
+    r3.run(120, [&](double t, RadarFrame &f) { breathingPerson(s3, f, t, t < 60 ? 100 : (t < 64 ? 100 + (t - 60) * 37 : 250), 14, 6.0, 1.5); });
+    RadarStatus c; r3.det.getStatus(r3.t, c);
+    RadarSim s5(604); RadarRun r5; r5.det.setEventHandler(onTagEvent);
+    r5.run(120, [&](double t, RadarFrame &f) { breathingPerson(s5, f, t, 150, 14, 6.0, 1.5); });
+    RadarStatus e; r5.det.getStatus(r5.t, e);
+    snprintf(d, sizeof d, "moving person: moved %d, passer-by %d, presence %d | still victim: moved %d", c.movedSeen, c.passerBySeen,
+             c.presence, e.movedSeen);
+    check(c.movedSeen && !c.passerBySeen && c.presence && !e.movedSeen, "V13  a confirmed person moving 1.5 m marks people moving", d);
+  }
+}
+
 int main() {
   testParser();
   testRadar();
   testCo2();
   testFusion();
+  testHardening();
   printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

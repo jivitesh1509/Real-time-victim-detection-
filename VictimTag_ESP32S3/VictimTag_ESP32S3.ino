@@ -127,7 +127,9 @@ static const float    CO2_MIN_RISE_PPM       = 30.0f;    // ... and add at least
 static const float    CO2_HOLD_FRACTION      = 0.5f;     // plateau above half the rise keeps the flag
 static const uint32_t CO2_RELEASE_MS         = 60000UL;  // below the plateau this long -> flag off
 static const uint32_t CO2_REPORT_RISE_MS     = 20000UL;  // shorter aborted rises are not reported
-static const float    CO2_PUFF_JUMP_PPM      = 100.0f;   // jump between two readings = breath puff
+static const float    CO2_PUFF_JUMP_PPM      = 60.0f;    // jump between two readings = breath puff (v1.3: was 100)
+static const float    CO2_PUFF_RH_JUMP       = 2.0f;     // %RH jump in one reading, together with ...
+static const float    CO2_PUFF_RH_CO2_PPM    = 30.0f;    // ... a CO2 jump of this much = breath puff (v1.3)
 static const uint32_t CO2_PUFF_BLOCK_MS      = 120000UL; // an isolated puff blocks CO2 evidence
 static const uint32_t CO2_PUFF_WINDOW_MS     = 60000UL;  // 3+ jumps in this window = steady breathing
 static const float    CO2_FLOOR_STEP_PPM     = 15.0f;    // 2-min floor rising this much twice = void filling
@@ -153,7 +155,10 @@ static const uint32_t FUSION_NO_IMU_MS       = 30000UL;  // start without an IMU
 static const uint32_t FUSION_ROTATION_MS     = 1000UL;   // sustained rotation = handling
 static const float    FUSION_HANDLING_DPS    = 45.0f;    // fast turn = handling
 static const uint32_t FUSION_FALL_LINK_MS    = 3000UL;   // a fall this soon after the first movement = its own tumble
-static const uint32_t FUSION_PASSERBY_MARGIN_MS = 120000UL; // a passer-by's breath may raise CO2 this long
+static const uint32_t FUSION_PASSERBY_MARGIN_MS = 120000UL; // breath of people who passed or moved near the tag may raise CO2 this long
+static const uint8_t  FUSION_TAP_GROUPS      = 2;        // separate tap groups needed for the IMU points (v1.3) ...
+static const uint32_t FUSION_TAP_WINDOW_MS   = 30000UL;  // ... within this time
+static const uint32_t FUSION_TAP_VIB_QUIET_MS = 10000UL; // a tap group this soon after vibration does not count (v1.3)
 
 // ---------- Localization: Wi-Fi FTM to the ESP32-C3 anchors (FTM_Anchor_ESP32C3) ----------
 static const bool     LOC_ENABLED            = true;     // false: no Wi-Fi, no position, no radio packet
@@ -1837,7 +1842,9 @@ enum TagReason : uint8_t {
   TR_PASSERBY,                       // CO2 rise waits: people passed the tag (v1 = s ago, v2 = s to wait)
   TR_HANDLED,                        // alert cleared because the tag was picked up / moved
   TR_HOLDOFF,                        // evidence arrived before the tag was armed
-  TR_STALE_MOVEMENT                  // IMU movement flag started before arming
+  TR_STALE_MOVEMENT,                 // IMU movement flag started before arming
+  TR_TAP_GROUP,                      // one tap group: IMU points wait for another (count = groups, v1 = window s)
+  TR_TAP_VIBRATION                   // tap group ignored: vibration ended v1 s ago
 };
 
 struct TagEvent {
@@ -1914,6 +1921,8 @@ struct RadarStatus {
   uint8_t  breathGate, breathBurstPct;   // gate followed, % of the last window bridged (movement)
   bool     passerBySeen;
   uint32_t lastPasserByMs;
+  bool     movedSeen;                // a confirmed target moved >= RADAR_WALK_CM (people moving near the tag)
+  uint32_t lastMovedMs;
   uint32_t frames, presences, breathings, rejections, passerBys;
 };
 
@@ -2037,6 +2046,8 @@ public:
     st.breathBurstPct = (uint8_t)(lastBurst_ * 100UL / BREATH_SAMPLES);
     st.passerBySeen = passerBySeen_;
     st.lastPasserByMs = lastPasserByMs_;
+    st.movedSeen = movedSeen_;
+    st.lastMovedMs = lastMovedMs_;
     st.frames = frames_;
     st.presences = presences_;
     st.breathings = breathings_;
@@ -2127,8 +2138,12 @@ private:
       startTrack(distEma_, now);       // follow it again from where it is now
     } else {
       // The confirmed person moves (not a passer-by): keep the presence, re-centre.
+      // Someone moving this far near the tag is usually one of several people
+      // around it (a trapped victim cannot walk): their breath may raise CO2.
       distMin_ = distMax_ = distEma_;
       leaving_ = true;                 // if it disappears now, it walked away: no long hold
+      movedSeen_ = true;
+      lastMovedMs_ = now;
     }
   }
 
@@ -2483,6 +2498,8 @@ private:
   uint32_t slotAbs_ = 0;
   bool     passerBySeen_ = false, pendingPasserBy_ = false;
   uint32_t lastPasserByMs_ = 0, pendingPasserByMs_ = 0;
+  bool     movedSeen_ = false;
+  uint32_t lastMovedMs_ = 0;
   uint32_t frames_ = 0, presences_ = 0, breathings_ = 0, rejections_ = 0, passerBys_ = 0;
   // breathing
   float    breathBuf_[BREATH_SAMPLES] = {};
@@ -2595,8 +2612,12 @@ public:
       ready_ = true;
       emit(TEV_CO2_READY, TR_NONE, now, 0, ppm, 0.0f, 0.0f);
     }
-    // Breath puff: a jump far faster than any void can fill.
-    if (havePrev_ && (float)ppm - prevPpm_ >= CO2_PUFF_JUMP_PPM) {
+    // Breath puff: a jump far faster than any void can fill - in CO2 alone, or
+    // a smaller CO2 jump that arrives with a humidity jump (exhaled air is near
+    // saturated; a void fills its humidity slowly).
+    const float jump = havePrev_ ? (float)ppm - prevPpm_ : 0.0f;
+    const bool humidPuff = havePrev_ && rh - prevRh_ >= CO2_PUFF_RH_JUMP && jump >= CO2_PUFF_RH_CO2_PPM;
+    if (havePrev_ && (jump >= CO2_PUFF_JUMP_PPM || humidPuff)) {
       if (jumpCount_ == 0 || now - lastJumpMs_ >= CO2_PUFF_BLOCK_MS) blockReported_ = false;   // a new block
       jumpTimes_[jumpHead_] = now;
       jumpHead_ = (uint8_t)((jumpHead_ + 1) % 4);
@@ -2606,6 +2627,7 @@ public:
       puffs_++;
     }
     prevPpm_ = ppm;
+    prevRh_ = rh;
     havePrev_ = true;
     raw_[rawHead_] = (float)ppm;
     rawTimes_[rawHead_] = now;
@@ -2840,7 +2862,7 @@ private:
   uint32_t riseStartMs_ = 0, confirmMs_ = 0, belowSinceMs_ = 0;
   float    riseStartPpm_ = 0.0f, peakPpm_ = 0.0f;
   bool     havePrev_ = false;
-  float    prevPpm_ = 0.0f, lastJumpPpm_ = 0.0f;
+  float    prevPpm_ = 0.0f, prevRh_ = 0.0f, lastJumpPpm_ = 0.0f;
   float    raw_[CO2_RAW_WINDOW] = {};
   uint32_t rawTimes_[CO2_RAW_WINDOW] = {};
   uint8_t  rawHead_ = 0, rawCount_ = 0;
@@ -2878,8 +2900,11 @@ struct FusionInputs {
   float imuGyroDps;
   uint32_t imuCollapses;             // falls (>= 80 ms free fall + impact) counted by the IMU
   uint32_t imuPatterns, imuBodyMovements, imuTaps;   // IMU evidence counters
+  bool  imuTapFlag, imuBodyFlag;     // which kind of IMU movement holds the flag
   bool  radarValid, radarPresence, radarBreathing, radarHeld, radarPasserBySeen;   // held: no current return
   uint32_t radarLastPasserByMs;
+  bool  radarMovedSeen;              // people moved near the tag (a confirmed target moved)
+  uint32_t radarLastMovedMs;
   bool  co2Valid, co2Accumulation;
   uint32_t co2RiseStartMs;
   float co2Level;                    // ppm now (mean of the last 4 readings: the filtered level lags ~2 min)
@@ -2892,6 +2917,7 @@ struct FusionStatus {
   uint8_t  presencePts, breathingPts, co2Pts, imuPts;
   bool     alert, alertLatched;      // latched = held through a fall until the tag is armed again
   bool     co2Suppressed, imuStale, co2Waiting, radarSuppressed;
+  bool     imuWaitingTaps;           // one tap group seen: the IMU points wait for another
   float    co2GainPpm;               // CO2 rise since the reference (arming / passer-by cleared)
   uint32_t co2WaitMs;                // time until the rise may count (0 = only the gain is missing)
   uint32_t alerts, placements, alertSinceMs;
@@ -2932,6 +2958,7 @@ public:
     st.alertLatched = alert_ && state_ != TAG_ARMED;
     st.co2Suppressed = co2Suppressed_;
     st.imuStale = imuStale_;
+    st.imuWaitingTaps = imuWaitTaps_;
     st.co2Waiting = co2Waiting_;
     st.radarSuppressed = radarSuppressed_;
     st.co2GainPpm = co2Gain_;
@@ -3023,6 +3050,8 @@ private:
       co2Counted_ = false;
       imuFresh_ = false;
       imuBaselinePending_ = true;
+      tapGroupCount_ = 0;
+      tapPaired_ = false;
     }
     state_ = s;
     stateSinceMs_ = now;
@@ -3034,10 +3063,11 @@ private:
 
   void score(const FusionInputs &in) {
     presencePts_ = breathingPts_ = co2Pts_ = imuPts_ = 0;
-    co2Suppressed_ = co2Waiting_ = radarSuppressed_ = imuStale_ = false;
+    co2Suppressed_ = co2Waiting_ = radarSuppressed_ = imuStale_ = imuWaitTaps_ = false;
     co2Gain_ = 0.0f;
     co2WaitMs_ = 0;
     followCo2Reference(in);
+    followTapGroups(in);
     if (state_ != TAG_ARMED) {
       lpi_ = 0;
       components_ = 0;
@@ -3077,8 +3107,12 @@ private:
         imuFresh_ = true;
       }
       if (in.imuMovement) {
-        if (imuFresh_) imuPts_ = LPI_IMU_MOVEMENT;
-        else imuStale_ = true;
+        // Taps alone count only as FUSION_TAP_GROUPS separate groups (3 taps,
+        // pause, 3 taps): one group can be a bumped table, typing or a machine.
+        const bool tapsOnly = in.imuTapFlag && !in.imuBodyFlag;
+        if (!imuFresh_) imuStale_ = true;
+        else if (tapsOnly && !tapPaired_) imuWaitTaps_ = true;
+        else imuPts_ = LPI_IMU_MOVEMENT;
       }
     }
 
@@ -3102,6 +3136,12 @@ private:
       markSeen_ = true;
       lastMarkMs_ = in.radarLastPasserByMs;
     }
+    // People moving near the tag (several people around it) breathe as much
+    // as a passer-by: their breath holds the CO2 rise the same way.
+    if (in.radarMovedSeen && (!markSeen_ || (int32_t)(in.radarLastMovedMs - lastMarkMs_) > 0)) {
+      markSeen_ = true;
+      lastMarkMs_ = in.radarLastMovedMs;
+    }
     uint32_t ref = co2ArmMs_;
     co2RefByPasser_ = false;
     if (markSeen_ && (int32_t)(lastMarkMs_ + FUSION_PASSERBY_MARGIN_MS - ref) > 0) {
@@ -3117,6 +3157,49 @@ private:
     if (!co2RefSet_ && in.co2Valid && (int32_t)(now - co2RefMs_) >= 0) {
       co2RefSet_ = true;
       co2RefPpm_ = in.co2Level;
+    }
+  }
+
+  // ---------- IMU TAP GROUPS ----------
+  // A new tap pattern from the IMU is one group. Groups count while armed and
+  // not within FUSION_TAP_VIB_QUIET_MS of vibration (machinery); vibration also
+  // cancels a group recorded just before it. FUSION_TAP_GROUPS groups within
+  // FUSION_TAP_WINDOW_MS make the taps count.
+  void followTapGroups(const FusionInputs &in) {
+    const uint32_t now = in.now;
+    if (in.imuVibration) {
+      vibSeen_ = true;
+      lastVibMs_ = now;
+      while (tapGroupCount_ > 0 && Elapsed::ms(now, tapGroups_[tapGroupCount_ - 1]) < FUSION_TAP_VIB_QUIET_MS) {
+        tapGroupCount_--;            // a group just before the vibration: the machine, not a victim
+      }
+      if (tapGroupCount_ < FUSION_TAP_GROUPS) tapPaired_ = false;
+    }
+    if (!in.imuValid) return;
+    const bool fresh = tapPatternsKnown_ && in.imuPatterns != tapPatternsSeen_;
+    tapPatternsSeen_ = in.imuPatterns;
+    tapPatternsKnown_ = true;
+    if (!fresh || state_ != TAG_ARMED) return;
+    if (vibSeen_ && Elapsed::ms(now, lastVibMs_) < FUSION_TAP_VIB_QUIET_MS) {
+      emit(TEV_FUSION_IGNORED, TR_TAP_VIBRATION, now, 0, Elapsed::ms(now, lastVibMs_) / 1000.0f, 0.0f);
+      return;
+    }
+    // keep the groups inside the window, then add this one
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < tapGroupCount_; i++) {
+      if (Elapsed::ms(now, tapGroups_[i]) <= FUSION_TAP_WINDOW_MS) tapGroups_[kept++] = tapGroups_[i];
+    }
+    if (kept == TAP_GROUP_SLOTS) {
+      for (uint8_t i = 1; i < kept; i++) tapGroups_[i - 1] = tapGroups_[i];
+      kept--;
+    }
+    tapGroups_[kept++] = now;
+    tapGroupCount_ = kept;
+    if (tapGroupCount_ >= FUSION_TAP_GROUPS) {
+      tapPaired_ = true;
+    } else {
+      tapPaired_ = false;
+      emit(TEV_FUSION_IGNORED, TR_TAP_GROUP, now, tapGroupCount_, FUSION_TAP_WINDOW_MS / 1000.0f, 0.0f);
     }
   }
 
@@ -3234,7 +3317,14 @@ private:
   bool     co2Episode_ = false, co2Counted_ = false, co2Reported_ = false;
   // IMU evidence after arming
   uint32_t imuPatterns0_ = 0, imuBody0_ = 0, imuTaps0_ = 0;
-  bool     imuFresh_ = false, imuBaselinePending_ = true;
+  bool     imuFresh_ = false, imuBaselinePending_ = true, imuWaitTaps_ = false;
+  // IMU tap groups (times of the recent groups, oldest first)
+  static const uint8_t TAP_GROUP_SLOTS = 4;
+  static_assert(FUSION_TAP_GROUPS >= 1 && FUSION_TAP_GROUPS <= TAP_GROUP_SLOTS, "FUSION_TAP_GROUPS must be 1-4");
+  uint32_t tapGroups_[TAP_GROUP_SLOTS] = {};
+  uint8_t  tapGroupCount_ = 0;
+  uint32_t tapPatternsSeen_ = 0, lastVibMs_ = 0;
+  bool     tapPatternsKnown_ = false, tapPaired_ = false, vibSeen_ = false;
   // alert
   bool     alert_ = false;
   uint32_t aboveSinceMs_ = 0, belowSinceMs_ = 0, alertSinceMs_ = 0;
@@ -5029,12 +5119,16 @@ static void runFusion(uint32_t now) {
   in.imuPatterns   = st.patterns;
   in.imuBodyMovements = st.bodyMovements;
   in.imuTaps       = st.taps;
+  in.imuTapFlag    = in.imuValid && st.tapFlag;
+  in.imuBodyFlag   = in.imuValid && st.bodyFlag;
   in.radarValid    = rs.health.responding;
   in.radarPresence = rs.health.responding && rs.status.presence;
   in.radarBreathing = rs.health.responding && rs.status.breathing;
   in.radarHeld     = rs.status.presenceHeld;
   in.radarPasserBySeen   = rs.status.passerBySeen;
   in.radarLastPasserByMs = rs.status.lastPasserByMs;
+  in.radarMovedSeen    = rs.status.movedSeen;
+  in.radarLastMovedMs   = rs.status.lastMovedMs;
   in.co2Valid        = cs.running && cs.status.ready;
   in.co2Accumulation = cs.status.accumulation;
   in.co2RiseStartMs  = cs.status.riseStartMs;
@@ -6188,9 +6282,15 @@ static void printTagEvent(const TagEvent &ev) {
       break;
     case TEV_FUSION_IGNORED:
       if (ev.reason == TR_PASSERBY) {
-        Serial.printf("[FUSION] CO2 rise on hold: a person passed the tag %.0f s ago (their breath) - it counts if "
-                      "CO2 is still rising (+%.0f ppm) %.0f s from now\n", ev.value1, CO2_MIN_RISE_PPM,
+        Serial.printf("[FUSION] CO2 rise on hold: people passed or moved near the tag %.0f s ago (their breath) - it "
+                      "counts if CO2 is still rising (+%.0f ppm) %.0f s from now\n", ev.value1, CO2_MIN_RISE_PPM,
                       ev.value2 + CO2_SUSTAIN_MS / 1000.0f);
+      } else if (ev.reason == TR_TAP_GROUP) {
+        Serial.printf("[FUSION] Tap group %lu of %u - the IMU points need another group (pause, then tap again) "
+                      "within %.0f s\n", (unsigned long)ev.count, (unsigned)FUSION_TAP_GROUPS, ev.value1);
+      } else if (ev.reason == TR_TAP_VIBRATION) {
+        Serial.printf("[FUSION] Tap group ignored: vibration ended %.1f s ago (needs %.0f s of quiet - machinery?)\n",
+                      ev.value1, FUSION_TAP_VIB_QUIET_MS / 1000.0f);
       }
       break;
     case TEV_LOC_READY:
@@ -6358,6 +6458,8 @@ static void printReport(uint32_t now) {
   else if (fs.imuPts) Serial.printf("%s\n", m.tapFlag && m.bodyFlag ? "tapping + body movement" :
                                     (m.tapFlag ? "victim tapping pattern" : "slow body movement"));
   else if (fs.imuStale) Serial.println("movement before arming ignored (counts after a new knock pattern)");
+  else if (fs.imuWaitingTaps) Serial.printf("one tap group - tap again after a pause (within %.0f s)\n",
+                                            FUSION_TAP_WINDOW_MS / 1000.0f);
   else if (m.tapSequence > 0) Serial.printf("knocks %u / %u\n", (unsigned)m.tapSequence, (unsigned)TAP_PATTERN_COUNT);
   else Serial.println("none");
 
@@ -6662,7 +6764,7 @@ static void printHelp() {
 static void printSummary() {
   uint8_t passed = 0, invalid = 0;
   printDivider('=');
-  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core + Wi-Fi FTM v1.2)\n", TAG_NODE_ID);
+  Serial.printf(" VALIDATION SUMMARY - %s (radar + CO2 + IMU + Fusion Core + Wi-Fi FTM v1.3)\n", TAG_NODE_ID);
   printDivider('-');
   for (uint8_t i = 0; i < SCENARIO_COUNT; i++) {
     if (g_results[i] == 1) passed++;
@@ -7196,7 +7298,7 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);
 
   printDivider('=');
-  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.2\n", TAG_NODE_ID);
+  Serial.printf("  VICTIM DETECTION TAG %s | ESP32-S3 Fusion Node v1.3\n", TAG_NODE_ID);
   Serial.println("  LD2410C radar + SCD40 CO2 + MPU6050 IMU -> Life Probability Index");
   Serial.println("  Wi-Fi FTM to the ESP32-C3 anchors -> position on the floor");
   printDivider('=');

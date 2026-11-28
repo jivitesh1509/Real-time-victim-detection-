@@ -1,4 +1,4 @@
-# Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.2)
+# Victim-Detection Tag — Three-Sensor Fusion Node with Wi-Fi FTM Localization (v1.3)
 
 **Project:** Multi-Modal Sensor Fusion and Wi-Fi FTM Based Localization Framework for High-Precision Real-Time Victim Detection in Structural Collapses
 **Module:** the tag node of Phase 3: HLK-LD2410C radar + SCD40 CO₂ + MPU6050 IMU on one ESP32-S3-WROOM-1-N16R8, fused into the Life Probability Index (LPI), and located on the floor plan by Wi-Fi FTM ranging to ESP32-C3 anchors (section 10)
@@ -15,7 +15,7 @@ The tag is pushed into a void in the rubble. It watches for signs of life, rejec
 | HLK-LD2410C 24 GHz radar | A **stable target within 3 m** for 10 s (moving or still person); held up to 2 min when a still person's return fades | **40** |
 | HLK-LD2410C (engineering mode) | A **breathing rhythm** (8–40 breaths/min) in the target's radar energy — *experimental* | **15** |
 | SCD40 CO₂ sensor | CO₂ **rising ≥ 15 ppm/min for 60 s and by ≥ 30 ppm**, still rising after the tag was armed (a person breathing in a closed void) | **25** |
-| MPU6050 IMU | A victim's **tapping pattern** or **slow body movement** (engine v2.1, unchanged) | **20** |
+| MPU6050 IMU | A victim's **tapping**, as **two separate tap groups within 30 s** (3+ knocks, a pause, 3+ knocks), or **slow body movement** (engine v2.1, unchanged) | **20** |
 
 **VICTIM ALERT** when the LPI is **≥ 75 for 3 s**. It stays active while the LPI is ≥ 60 and clears after 30 s below 60. No single sensor can reach 75 on its own, which is the main defence against false alarms. For example:
 - radar presence + breathing + CO₂ = 80 → alert (an unconscious, motionless victim)
@@ -23,6 +23,11 @@ The tag is pushed into a void in the rubble. It watches for signs of life, rejec
 - radar presence + breathing = 55 → no alert (could be a rescuer standing still)
 
 The IMU also gives two **rescuer safety alerts** that are not signs of life: **structural shift** (debris settling, ≥ 5°) and **secondary collapse** (free fall + impact).
+
+**New in v1.3 (false alarms seen in a crowded demo room):**
+- **Taps:** one group of knocks gives nothing; the +20 needs a second group within 30 s, and a group within 10 s after vibration does not count (vibration also cancels a group recorded just before it). One group can be a bumped table, typing on a laptop on the same table, or a machine's clunks; a victim keeps signalling. Slow body movement still counts at once.
+- **Breath puffs:** a jump of **60 ppm** (was 100) between two readings, or **30 ppm together with a 2 %RH humidity jump** (exhaled air is near saturated), is a puff.
+- **People around the tag:** a CO₂ rise is held, as after a passer-by, when a confirmed radar target moves 1.2 m or more (several people moving around the tag), not only when someone walks past.
 
 The weights follow the Phase 2 plan (radar 40, CO₂ 25, IMU 20, alert 75). The plan's "+15 heart rate" slot is filled by the radar **breathing rhythm**, because the LD2410C gives no heart rate.
 
@@ -166,14 +171,15 @@ Type **`g`** to add the radar's per-gate energies (energy / radar threshold) to 
 | Source of false alarms | Defence |
 |---|---|
 | **Rescuers placing the tag** | The IMU detects handling; scoring starts 60 s after the tag comes to rest. Evidence from before arming needs fresh evidence after it: the IMU flag counts only after a new tap pattern (or 3 new knocks / a body movement), and a CO₂ rise that began before arming counts only if CO₂ rises another 30 ppm over the 60 s after arming (CO₂ the rescuers breathed into the void stays flat or falls). That check uses the mean of the last 4 readings, because the filtered level lags the sensor by about 2 minutes and would keep "rising" after the rescuers have gone |
-| **People walking past** | The radar follows each target. One that moves more than 1.2 m (smoothed distance), or a moving target seen for less than 10 s, is a passer-by. A CO₂ rise that begins within 120 s of a passer-by is held until their breath has cleared (120 s) and counts only if it is still rising (+30 ppm over the next 60 s); once counted, later passers-by cannot remove it. A confirmed person who then walks away is also marked (a rescuer who stood at the tag). Not passers-by: a target that walks in and stays (a victim crawling into place), a confirmed person shifting position, the same person seen again at the same spot, a still return that flickers |
+| **People walking past, or moving around the tag** | The radar follows each target. One that moves more than 1.2 m (smoothed distance), or a moving target seen for less than 10 s, is a passer-by. A confirmed target that then moves 1.2 m or more marks *people moving near the tag* (v1.3). A CO₂ rise that begins within 120 s of a passer-by or of people moving is held until their breath has cleared (120 s) and counts only if it is still rising (+30 ppm over the next 60 s); once counted, later passers-by cannot remove it. A confirmed person who then walks away is also marked (a rescuer who stood at the tag). Not passers-by: a target that walks in and stays (a victim crawling into place), a confirmed person shifting position, the same person seen again at the same spot, a still return that flickers |
 | **People outside the void** | The radar's maximum gate is set to 4 (reports up to ~3.75 m) and the firmware ignores everything reported beyond 3.0 m |
-| **Breath on the CO₂ sensor** | A jump ≥ 100 ppm between two readings is a puff and blocks CO₂ evidence for 2 min. A rise is only accepted if the raw readings are still rising, not decaying. It must also last 60 s and add ≥ 30 ppm. Not blocked: steady breathing at the sensor (3 jumps a minute), and plumes on top of a void that keeps filling (the 2-minute minimum of the readings rises twice in a row) — a victim breathing near the tag |
+| **Breath on the CO₂ sensor** | A jump ≥ 60 ppm between two readings, or ≥ 30 ppm with a ≥ 2 %RH humidity jump (v1.3), is a puff and blocks CO₂ evidence for 2 min. A rise is only accepted if the raw readings are still rising, not decaying. It must also last 60 s and add ≥ 30 ppm. Not blocked: steady breathing at the sensor (3 jumps a minute), and plumes on top of a void that keeps filling (the 2-minute minimum of the readings rises twice in a row) — a victim breathing near the tag |
 | **A victim who keeps knocking** | Each knock moves the arm and fills the radar gate for 1–3 s. Those samples are left out of the breathing analysis, so the rhythm is still found (simulation: 36/36 with knocks every 15–30 s) |
 | **Secondary collapse during an alert** | The alert stays active through the 15 s settling, and evidence already counted (CO₂ rise, IMU) stays counted, so the rescuers do not lose the victim when debris shifts |
 | **Ambient CO₂ drift** | 15 ppm/min is 50–100 × faster than natural outdoor drift. The rate comes from a Kalman filter + Haar DWT denoising + least-squares slope, as in Phase 2 |
 | **Fans, machinery** | A steady moving target has no breathing rhythm, so it scores at most 40. A shaking tag fills every radar gate with motion: while the IMU reports vibration the radar is not counted, and a presence that appeared during vibration counts again only after the radar has seen a current return for 10 s. Knocks are paused during vibration (IMU engine) |
 | **Footsteps, handling, debris settling** | IMU engine v2.1 (96 validated simulation checks): frequency, onset, decay and rhythm tests |
+| **A bumped table, typing, a machine's clunks** | One group of knocks gives nothing: the IMU points need two separate tap groups within 30 s, none within 10 s after vibration (v1.3) |
 | **Any single faulty sensor** | Fusion: at most 55 points without a second, independent sensor |
 
 **Radar breathing rhythm (experimental):**
@@ -206,10 +212,10 @@ Type the test number and press Enter. Each test prints its instructions and a 3-
 | 4 | Still person (90 s) | Sit or lie still 1–2 m in front of the radar, breathing normally | Radar presence confirmed; breathing rate reported if found |
 | 5 | CO₂ void (240 s) | Tag in a large box or under a covered table with a person breathing normally inside; wait until the tag is ARMED, then start | CO₂ rise counted by the fusion (+25) |
 | 6 | Breath puff (120 s) | Exhale **once** strongly onto the CO₂ sensor (2–5 cm), then step away | No CO₂ accumulation, no alert (INVALID if no puff reached the sensor) |
-| 7 | Tapping (20 s) | Knock firmly 15–30 cm from the tag, 3–5 times at ~2 per second | Tap pattern |
+| 7 | Tapping (20 s) | Knock firmly 15–30 cm from the tag, 3–5 times at ~2 per second; pause 3–5 s and knock 3–5 times again (the +20 needs both groups) | Tap pattern |
 | 8 | Fast knocking (20 s) | Knock 5–8 times per second for ~3 s | Tap pattern, no vibration event |
 | 9 | Vibration (20 s) | Vibrating phone on the surface within 10 cm for 5+ s | Vibration detected, no tap pattern, no alert |
-| 10 | Full victim (300 s) | The volunteer gets into place **before** the tag is placed: still within 1.5 m in a confined space (box / covered table), breathing normally. When the tag is ARMED, start the test; knock 3–5 times every ~20 s | **VICTIM ALERT** |
+| 10 | Full victim (300 s) | The volunteer gets into place **before** the tag is placed: still within 1.5 m in a confined space (box / covered table), breathing normally. When the tag is ARMED, start the test; knock 3–5 times every ~20 s (two groups within 30 s give the +20) | **VICTIM ALERT** |
 | 11 | Safety (30 s) | Tilt the base 10–15° and leave it, or drop the tag 20–30 cm onto a cushion | Shift or collapse alert, no victim alert |
 | 12 | Radar fault (40 s) | Disconnect the radar TX wire (GPIO 18) for ~5 s, then reconnect | Radar fault and recovery; IMU and CO₂ keep running |
 | 13 | Localization (60 s) | Put the tag still at a spot among the anchors. Type `13 x y` with its tape-measured position in metres (or just `13`) | A position from 3+ anchors in ≥ 80 % of updates and 95 % of them within 1.0 m; with `x y`, the mean position within 1.5 m of the true spot |
@@ -250,10 +256,10 @@ Other keys: `a` = arm now, `g` = gate view, `l` = per-anchor ranges, `k <n> <m>`
 
 | ESP32 Arduino core | Result | Warnings | Flash | RAM |
 |---|---|---|---|---|
-| 2.0.9 | OK | 0 | 806,517 bytes (61 %) | 74,212 bytes |
-| 2.0.9, USB CDC On Boot | OK | 0 | 809,709 bytes (61 %) | 74,324 bytes |
-| 3.3.12 | OK | 0 | 1,012,285 bytes (77 %) | 76,656 bytes |
-| 3.3.12, USB CDC On Boot | OK | 0 | 1,016,553 bytes (77 %) | 76,848 bytes |
+| 2.0.9 | OK | 0 | 807,433 bytes (61 %) | 74,268 bytes |
+| 2.0.9, USB CDC On Boot | OK | 0 | 810,677 bytes (61 %) | 74,380 bytes |
+| 3.3.12 | OK | 0 | 1,013,245 bytes (77 %) | 76,712 bytes |
+| 3.3.12, USB CDC On Boot | OK | 0 | 1,017,489 bytes (77 %) | 76,888 bytes |
 
 Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB app partition still has room. `FTM_Anchor_ESP32C3` v1.0.1 builds with 0 warnings as well (ESP32C3 Dev Module, USB CDC On Boot: 711,514 bytes on 2.0.9, 978,881 bytes on 3.3.12).
 
@@ -262,7 +268,7 @@ Wi-Fi and ESP-NOW account for most of the growth since v1.0; the default 1.25 MB
 - It then tests the new engines with simulated sensor data:
   - LD2410C frames are encoded byte for byte and fed through the parser.
   - The SCD40 is modelled with its datasheet response time (τ63 = 60 s), 5 s readings and noise.
-- Result: **62 passed, 0 failed**, plus **38 of 38** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch, and that the localization engine is identical in the tag and `LocTest_ESP32S3`. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
+- Result: **71 passed, 0 failed** (including 9 checks of the v1.3 rules), plus **38 of 38** localization tests (`test_loc.cpp`, section 10). It also checks that the radio packet is identical in the tag and the anchor sketch, and that the localization engine is identical in the tag and `LocTest_ESP32S3`. The MPU6050 suite (`run_tests.sh`) still gives 96/96.
 
 | Group | Result |
 |---|---|
@@ -283,7 +289,7 @@ Beyond the suite: 600 three-minute runs of a still target with movement bursts g
 
 1. **Breathing from a presence radar is best-effort (experimental).** The LD2410C is a presence sensor, not a vital-signs radar; there is no published breathing output and its energy values are smoothed internally. The rhythm search was validated in simulation only. On hardware it needs a still person and enough energy fluctuation. If no rhythm is found, the tag still alerts on presence + CO₂ + IMU.
 2. **A rescuer standing still within 3 m looks like a victim to the radar** (presence, possibly breathing = 55). The hold-off, and the rule that a second sensor is needed, are the defences.
-3. **CO₂ cannot tell rescuers working nearby from a victim.** A team in a semi-enclosed space raises CO₂ at a similar rate. A rise must still be going after arming and after people seen passing have gone, but a team working out of the radar's view for minutes is indistinguishable.
+3. **CO₂ cannot tell people working nearby from a victim.** A team in a semi-enclosed space raises CO₂ at a similar rate. A rise must still be going after arming and after people seen passing or moving near the tag have gone, but a team working out of the radar's view for minutes is indistinguishable. A crowded demonstration room does the same: the audience's breath raises CO₂ like a victim's void, and the people themselves are real radar targets. Demonstrate with the tag in a box facing inward, the audience behind the radar, and the tag on a soft pad, off the laptop's table.
 4. **CO₂ detection takes 1–6 minutes:** about 1 min in a small void, ~6 min in a 17 m³ void (with breath plumes on the sensor up to ~6 min). Above about 20 m³, a resting adult raises CO₂ by less than 15 ppm/min.
 5. **A void at equilibrium gives no CO₂ points.** When the tag is pushed into a void that a victim has occupied for hours, the CO₂ step seen during placement counts only if CO₂ keeps rising after arming. If the void is at a plateau (ventilated), the CO₂ points are lost and the alert must come from presence + breathing + IMU. This is the price of not counting the rescuers' own breath.
 6. **A confirmed still person is held for up to 2 min** after the radar return fades (a motionless person can fade into the background). Someone who leaves without being seen walking away keeps the presence (+40) for up to 2 min.
@@ -314,9 +320,11 @@ All parameters are in the **USER CONFIGURATION** block at the top of the sketch.
 | Breathing never found on a still person | `BREATH_MIN_CORR` / `BREATH_MIN_STD` | 0.40 / 0.7 (check the gate view with `g`) |
 | Breathing lost while the victim knocks | `BREATH_BURST_MADS` / `BREATH_MAX_BURST` | 4.0 / 0.5 |
 | CO₂ rise too slow to trigger in your test box | `CO2_RATE_THRESHOLD` | 10 (more false alarms from drift) |
-| Breath puffs still counted | `CO2_PUFF_JUMP_PPM` | 60 |
+| Breath puffs still counted | `CO2_PUFF_JUMP_PPM` / `CO2_PUFF_RH_CO2_PPM` | 40 / 20 |
 | CO₂ rises near passers-by take too long to count | `FUSION_PASSERBY_MARGIN_MS` | 90000 (default 120000) |
 | Hold-off too long for demonstrations | `FUSION_HOLDOFF_MS` | 30000 (or type `a`) |
+| Single knock groups should count again (v1.2 behaviour) | `FUSION_TAP_GROUPS` | 1 |
+| Taps still counted near machinery | `FUSION_TAP_VIB_QUIET_MS` | 20000 |
 | A different site altitude | `CO2_SENSOR_ALTITUDE_M` | metres above sea level |
 | Each tag needs its own name | `TAG_NODE_ID` | "TAG-02", ... |
 | Anchors on another Wi-Fi channel | type `ch <n>` on the tag (saved; `LOC_CHANNEL` is only the default) | the same channel as `ch` on every anchor |
@@ -364,7 +372,7 @@ FTM measures time-of-flight ranges to fixed anchors using only the ESP32's Wi-Fi
 
 1. **Anchors.** Flash `FTM_Anchor_ESP32C3` on each ESP32-C3 (see its README). In its Serial Monitor give each anchor its own number and position, for example `id 1` then `pos 0 0 1.2` (x, y and antenna height in metres).
 2. **Place them around the search area**, ideally at the corners, with the antenna 1–1.5 m above the floor and a clear line of sight to the area. Do not put them all on one wall. Measure x and y with a tape from one corner (x along one wall, y along the other).
-3. **Tag.** Upload this sketch (the banner says v1.2). Within a few seconds the report shows `LOCATION: ...`. Type `l` to see each anchor's range, signal and calibration.
+3. **Tag.** Upload this sketch (the banner says v1.3). Within a few seconds the report shows `LOCATION: ...`. Type `l` to see each anchor's range, signal and calibration.
 4. **Tell the tag its height.** Measure the tag's antenna height above the floor and type `th <m>`, e.g. `th 0.8` on a table (default 0.2 m, a tag on the floor). It is saved. If the anchors use another channel, type `ch <n>` too (saved; the tag restarts).
 5. **Calibrate each anchor, at 2–3 distances.** ESP32 FTM ranges carry a bias of a metre or more that differs per anchor; calibration removes it. With the anchors in their final places and mounting:
    - put the tag still, in clear view, at a tape-measured **straight-line** distance from anchor 1's antenna, nobody in between;
