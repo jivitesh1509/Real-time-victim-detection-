@@ -193,6 +193,7 @@ if (require.main === module) {
     await pres.writeFile({ fileName: OUT });
     const themeJs = process.env.APPLY_THEME;   // the pptx skill's apply_theme.js, when available
     if (themeJs) await require(themeJs).applyTheme(OUT, THEME);
+    await require('./fix_pptx_paragraphs')(OUT);   // drop pptxgenjs' stray mid-paragraph <a:pPr> so bullets render
     console.log('wrote', OUT, '| last box ends at', (Y4 + H4).toFixed(2), 'in of', H);
   })();
 }
