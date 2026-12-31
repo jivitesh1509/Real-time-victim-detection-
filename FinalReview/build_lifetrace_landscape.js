@@ -322,7 +322,7 @@ txt([
   { text: 'ANANYA B K', options: { bold: true, breakLine: true } },
   { text: 'BENNY HINN', options: { bold: true, breakLine: true } },
   { text: 'L JIVITESH', options: { bold: true, breakLine: true } },
-  { text: 'MUHAMMED ZENIN P', options: { bold: true, breakLine: true } },
+  { text: 'MOHAMMED ZENIN P', options: { bold: true, breakLine: true } },
   { text: 'GUIDE – Dr. NISHA C. RANI', options: { bold: true, color: ORANGE, fontSize: 13.5, breakLine: true } },
   { text: 'Associate Professor, Dept. of EEE, TOCE' },
 ], { x: X3 + 0.1, y: SBY, w: COLW - 0.2, h: SBH, fontSize: BODY, color: WHITE, align: 'center', valign: 'middle', lineSpacingMultiple: 1.05 });
