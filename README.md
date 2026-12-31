@@ -6,6 +6,9 @@ The Oxford College of Engineering, Bengaluru (VTU).
 **Team:** Ananya B K · Benny Hinn · L Jivitesh · Mohammed Zenin P
 **Guide:** Dr. Nisha C. Rani, Associate Professor, Dept. of EEE
 
+**See it working:** demo video, photos and an interactive walkthrough on
+[L Jivitesh's portfolio](https://claude.ai/artifact/PFsoPjbvecEh3qdyTiiqd8).
+
 A low-cost tag is placed in a void in the rubble. It fuses three independent signs of life (24 GHz radar
 presence, a rise in exhaled CO₂, and the victim's tapping) into a **Life Probability Index (LPI, 0–100)**,
 finds its own position by **Wi-Fi FTM** ranging to four anchors (no GPS, no extra ranging chip), and
