@@ -1,0 +1,92 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  #c { position: relative; width: 1080px; height: 754px; background: #ffffff; font-family: 'Inter', 'DejaVu Sans', sans-serif; color: #1b1b1b; }
+  .t { position: absolute; left: 0; width: 1080px; top: 22px; text-align: center; font-size: 34px; font-weight: 700; letter-spacing: 0.5px; }
+  .t span { border-bottom: 3px solid #1b1b1b; padding-bottom: 2px; }
+  .box { position: absolute; box-sizing: border-box; display: flex; align-items: center; justify-content: center; text-align: center;
+         padding: 6px 12px; font-size: 14.5px; line-height: 1.32; border: 1.6px solid #2F4A7B; border-radius: 8px; background: #fff; }
+  .start { background: #1E3A64; border: none; border-radius: 50%; color: #fff; font-weight: 700; font-size: 21px; letter-spacing: 0.5px; }
+  .lpi { background: #FDEFE3; border-color: #D98C4F; font-size: 16px; }
+  .dash { background: #E3F0DB; border-color: #6FA857; }
+  .ftm { background: #F3EEF9; border: 1.8px dashed #7B5EA7; }
+  .alert { background: #C00000; border: none; color: #fff; font-weight: 700; font-size: 17px; }
+  .note { background: #E9EFF8; border: 1.5px solid #C9D6EA; border-radius: 10px; justify-content: flex-start; text-align: left; font-size: 15.5px; padding: 8px 20px; }
+  .timing { position: absolute; box-sizing: border-box; background: #FDEEE2; border: 1.5px solid #F2B48A; border-radius: 10px; padding: 10px 16px; }
+  .timing h3 { margin: 0 0 6px; color: #C55A11; font-size: 18px; font-weight: 600; }
+  .timing ul { margin: 0; padding-left: 18px; font-size: 13.4px; line-height: 1.32; }
+  .timing li { margin-bottom: 3px; }
+  .lbl { position: absolute; font-size: 15px; font-weight: 600; }
+  svg { position: absolute; left: 0; top: 0; }
+  sub { font-size: 0.72em; }
+</style></head>
+<body><div id="c">
+  <div class="t"><span>SYSTEM FLOWCHART</span></div>
+
+  <div class="box start" style="left:60px; top:110px; width:280px; height:85px;">START</div>
+  <div class="box note" style="left:400px; top:110px; width:618px; height:85px;">
+    <div>The tag runs this loop continuously: the LPI is updated every 100 ms and a report is sent every 2 s. The <b>orange path</b> returns to reading the sensors.</div>
+  </div>
+
+  <!-- left column: the tag's processing loop -->
+  <div class="box" style="left:60px; top:230px; width:280px; height:70px;">Initialise I²C sensors, radar UART, Wi-Fi FTM + ESP-NOW; calibrate IMU (still ~3 s)</div>
+  <div class="box" style="left:60px; top:325px; width:280px; height:70px;"><div>Hold-off: tag still for 60 s → <b>ARMED</b><br>(picked up → hold-off restarts)</div></div>
+  <div class="box" style="left:60px; top:420px; width:280px; height:70px;"><div>Read sensors: radar (10 /s), CO<sub>2</sub> (every 5 s), IMU (500 Hz)</div></div>
+  <div class="box" style="left:60px; top:515px; width:280px; height:70px;"><div>Filter &amp; reject: Kalman, Haar DWT; passers-by, breath puffs, vibration</div></div>
+  <div class="box lpi" style="left:60px; top:610px; width:280px; height:70px;"><div><b>Compute LPI (0–100)</b><br><span style="font-size:13.5px">every 100 ms</span></div></div>
+
+  <!-- middle column: reporting chain -->
+  <div class="box dash" style="left:400px; top:230px; width:280px; height:70px;"><div><b>Dashboard (VictimMap.html):</b> map, LPI, sensor breakdown, alert banner + buzzer</div></div>
+  <div class="box" style="left:400px; top:325px; width:280px; height:70px;"><div>Anchor A1 (gateway) → USB:<br>one JSON line per packet</div></div>
+  <div class="box" style="left:400px; top:420px; width:280px; height:70px;"><div>Send <b>ESP-NOW</b> packet every 2 s:<br>LPI, alert, readings, (x, y)</div></div>
+
+  <!-- right column -->
+  <div class="timing" style="left:740px; top:230px; width:278px; height:182px;">
+    <h3>Timing</h3>
+    <ul>
+      <li>IMU: 500 Hz on core 1</li>
+      <li>CO<sub>2</sub> every 5 s; LPI every 100 ms</li>
+      <li>Radar, FTM, ESP-NOW on core 0</li>
+      <li>FTM: one anchor at a time, A1 → A4</li>
+      <li>Alert holds at LPI ≥ 60; clears after 30 s below 60</li>
+    </ul>
+  </div>
+  <div class="box ftm" style="left:740px; top:428px; width:278px; height:70px;"><div><b>Parallel task:</b> Wi-Fi FTM to A1–A4 → trilateration (x, y) ± accuracy</div></div>
+  <div class="box alert" style="left:740px; top:610px; width:278px; height:70px;">Set VICTIM ALERT flag</div>
+
+  <svg width="1080" height="754" viewBox="0 0 1080 754">
+    <defs>
+      <marker id="aN" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2F4A7B"/></marker>
+      <marker id="aO" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#C55A11"/></marker>
+      <marker id="aR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#A50000"/></marker>
+      <marker id="aP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7B5EA7"/></marker>
+    </defs>
+    <!-- decision diamond -->
+    <polygon points="540,598 680,645 540,692 400,645" fill="#E9EFF8" stroke="#2F4A7B" stroke-width="1.6"/>
+    <text x="540" y="651" text-anchor="middle" font-family="Inter, DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#1b1b1b">LPI ≥ 75 for 3 s ?</text>
+
+    <g stroke="#2F4A7B" stroke-width="2.2" fill="none">
+      <line x1="200" y1="195" x2="200" y2="227" marker-end="url(#aN)"/>
+      <line x1="200" y1="300" x2="200" y2="322" marker-end="url(#aN)"/>
+      <line x1="200" y1="395" x2="200" y2="417" marker-end="url(#aN)"/>
+      <line x1="200" y1="490" x2="200" y2="512" marker-end="url(#aN)"/>
+      <line x1="200" y1="585" x2="200" y2="607" marker-end="url(#aN)"/>
+      <line x1="340" y1="645" x2="397" y2="645" marker-end="url(#aN)"/>
+      <line x1="540" y1="598" x2="540" y2="493" marker-end="url(#aN)"/>
+      <line x1="540" y1="420" x2="540" y2="398" marker-end="url(#aN)"/>
+      <line x1="540" y1="325" x2="540" y2="303" marker-end="url(#aN)"/>
+    </g>
+    <!-- orange loop back to reading the sensors -->
+    <line x1="400" y1="455" x2="343" y2="455" stroke="#C55A11" stroke-width="2.6" marker-end="url(#aO)"/>
+    <!-- yes: alert, then into the next packet -->
+    <g stroke="#A50000" stroke-width="2.4" fill="none">
+      <line x1="680" y1="645" x2="737" y2="645" marker-end="url(#aR)"/>
+      <polyline points="770,610 770,548 710,548 710,478 683,478" marker-end="url(#aR)"/>
+    </g>
+    <!-- parallel FTM position into the packet -->
+    <line x1="740" y1="445" x2="683" y2="445" stroke="#7B5EA7" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#aP)"/>
+  </svg>
+  <div class="lbl" style="left:549px; top:548px; color:#1E3A64;">No</div>
+  <div class="lbl" style="left:690px; top:616px; color:#A50000;">Yes</div>
+</div></body></html>
