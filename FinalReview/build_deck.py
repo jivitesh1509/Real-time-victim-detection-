@@ -160,8 +160,8 @@ box(sl, 4.67, 4.3, 4.0, 0.6, fill=NAVY, radius=0.5)
 tbox(sl, 4.67, 4.3, 4.0, 0.6, ['FINAL INTERNAL REVIEW'], size=20, color=WHITE, bold=True, align='c', anchor='m')
 tbox(sl, 1.2, 5.25, 6.2, 1.6, [
     [('Submitted by', {'bold': True, 'color': MUTED, 'size': 14})],
-    'Ananya B. K.  (1OX23EE002)', 'Benny Hinn  (1OX23EE005)', 'L. Jivitesh  (1OX23EE024)',
-    'Mohammed Zenin P  (1OX22EE017)'], size=18, color=INK)
+    'Ananya B. K.', 'Benny Hinn', 'L. Jivitesh',
+    'Mohammed Zenin P'], size=18, color=INK)
 tbox(sl, 8.0, 5.25, 4.2, 1.6, [
     [('Under the guidance of', {'bold': True, 'color': MUTED, 'size': 14})],
     [('Dr. Nisha C. Rani', {'bold': True})], 'Associate Professor', 'Department of EEE'], size=18, color=INK)

@@ -289,8 +289,8 @@ txt([{ text: '“EVERY SECOND COUNTS –', options: { breakLine: true } }, { tex
 card(BX, R5, WIDE, R5H, { fill: NAVY, line: ORANGE, lw: 2, r: 0.14, name: 'submitted_box' });
 txt([
   { text: 'SUBMITTED BY', options: { bold: true, color: ORANGE, fontSize: 14, breakLine: true, charSpacing: 2 } },
-  { text: 'ANANYA B K (1OX23EE002)  ·  BENNY HINN (1OX23EE005)', options: { bold: true, breakLine: true } },
-  { text: 'L JIVITESH (1OX23EE024)  ·  MOHAMMED ZENIN P (1OX22EE017)', options: { bold: true, breakLine: true } },
+  { text: 'ANANYA B K  ·  BENNY HINN', options: { bold: true, breakLine: true } },
+  { text: 'L JIVITESH  ·  MOHAMMED ZENIN P', options: { bold: true, breakLine: true } },
   { text: 'GUIDE – Dr. NISHA C. RANI, Associate Professor, Dept. of EEE, TOCE', options: { bold: true } },
 ], { x: BX + 0.15, y: R5, w: WIDE - 0.3, h: R5H, fontSize: BODY, color: WHITE, align: 'center', valign: 'middle', lineSpacingMultiple: 1.0 });
 
