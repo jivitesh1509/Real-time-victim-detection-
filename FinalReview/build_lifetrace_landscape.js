@@ -319,10 +319,10 @@ const SBY = BOTTOM - SBH;
 card(X3, SBY, COLW, SBH, { fill: NAVY, line: ORANGE, lw: 2.25, r: 0.16, name: 'submitted_box' });
 txt([
   { text: 'SUBMITTED BY', options: { bold: true, color: ORANGE, fontSize: 16, breakLine: true, charSpacing: 3 } },
-  { text: 'ANANYA B K (1OX23EE002)', options: { bold: true, breakLine: true } },
-  { text: 'BENNY HINN (1OX23EE005)', options: { bold: true, breakLine: true } },
-  { text: 'L JIVITESH (1OX23EE024)', options: { bold: true, breakLine: true } },
-  { text: 'MUHAMMED ZENIN P (1OX22EE017)', options: { bold: true, breakLine: true } },
+  { text: 'ANANYA B K', options: { bold: true, breakLine: true } },
+  { text: 'BENNY HINN', options: { bold: true, breakLine: true } },
+  { text: 'L JIVITESH', options: { bold: true, breakLine: true } },
+  { text: 'MUHAMMED ZENIN P', options: { bold: true, breakLine: true } },
   { text: 'GUIDE – Dr. NISHA C. RANI', options: { bold: true, color: ORANGE, fontSize: 13.5, breakLine: true } },
   { text: 'Associate Professor, Dept. of EEE, TOCE' },
 ], { x: X3 + 0.1, y: SBY, w: COLW - 0.2, h: SBH, fontSize: BODY, color: WHITE, align: 'center', valign: 'middle', lineSpacingMultiple: 1.05 });
