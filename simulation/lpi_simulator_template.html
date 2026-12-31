@@ -1,0 +1,1017 @@
+<title>LPI Simulator</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="VictimTag TAG-01: the Life Probability Index in 20 scenarios, run through the tag's own detection code.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: field-console page. Score explainer, then a two-pane scenario player (scenario list | live player with
+   a shared-time chart stack and event log), then the false-alarm matrix and the results table. */
+:root {
+  --bg: #f3f5f7;
+  --surface: #fcfcfd;
+  --surface-2: #eaeef2;
+  --ink: #10161d;
+  --ink-2: #4a5562;
+  --muted: #76808c;
+  --hair: #dce1e7;
+  --axis: #c2c9d2;
+  --s1: #2a78d6;            /* radar presence */
+  --s2: #eb6834;            /* radar breathing */
+  --s3: #1baf7a;            /* CO2 rise */
+  --s4: #eda100;            /* IMU movement */
+  --alert: #d03b3b;
+  --alert-wash: rgba(208, 59, 59, 0.10);
+  --good: #0ca30c;
+  --good-ink: #006300;
+  --state-wash: rgba(16, 22, 29, 0.055);
+  --focus: #2a78d6;
+  --font: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0c0f13; --surface: #141920; --surface-2: #1c232c; --ink: #edf0f3; --ink-2: #b6bec8; --muted: #8a939e;
+    --hair: #29313b; --axis: #3a434e; --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --alert: #e05252; --alert-wash: rgba(224, 82, 82, 0.14); --good: #0ca30c; --good-ink: #2fbf2f;
+    --state-wash: rgba(237, 240, 243, 0.06); --focus: #6da7ec; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0c0f13; --surface: #141920; --surface-2: #1c232c; --ink: #edf0f3; --ink-2: #b6bec8; --muted: #8a939e;
+  --hair: #29313b; --axis: #3a434e; --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+  --alert: #e05252; --alert-wash: rgba(224, 82, 82, 0.14); --good: #0ca30c; --good-ink: #2fbf2f;
+  --state-wash: rgba(237, 240, 243, 0.06); --focus: #6da7ec; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 48px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 40px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 34px; font-weight: 700; line-height: 1.15; }
+h2 { font-size: 22px; font-weight: 600; }
+h3 { font-size: 15px; font-weight: 600; }
+p { margin: 0; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
+.lede { max-width: 72ch; color: var(--ink-2); font-size: 16px; }
+.muted { color: var(--muted); }
+section { display: grid; gap: 16px; min-width: 0; }
+.sec-head { display: grid; gap: 6px; }
+.sec-head p { max-width: 72ch; color: var(--ink-2); }
+button, select, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* ---------- header ---------- */
+header { display: grid; gap: 12px; }
+.method { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--ink-2); }
+.method span::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--good); margin-right: 8px; vertical-align: 2px; }
+
+/* ---------- score explainer ---------- */
+.sensors { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.sensor { background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; padding: 14px 16px; display: grid; gap: 8px; align-content: start; }
+.sensor .top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.sensor .pts { font-size: 28px; font-weight: 700; line-height: 1; }
+.sensor .name { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.sw.s1 { background: var(--s1); } .sw.s2 { background: var(--s2); } .sw.s3 { background: var(--s3); } .sw.s4 { background: var(--s4); }
+.sensor dl { margin: 0; display: grid; gap: 6px; font-size: 13.5px; }
+.sensor dt { font-family: var(--mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.sensor dd { margin: 0; color: var(--ink-2); }
+.rule { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 12px; }
+.rule-card { background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; padding: 16px; display: grid; gap: 12px; align-content: start; }
+.facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.fact { display: grid; gap: 2px; }
+.fact b { font-size: 24px; line-height: 1.1; }
+.fact span { font-size: 12.5px; color: var(--ink-2); }
+.examples { display: grid; gap: 8px; }
+.ex { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; font-size: 13.5px; }
+.ex .sum { font-family: var(--mono); font-size: 13px; color: var(--ink-2); }
+.stack { display: flex; height: 10px; width: 120px; border-radius: 3px; overflow: hidden; background: var(--surface-2); gap: 2px; }
+.stack i { display: block; height: 100%; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; border: 1px solid var(--hair); background: var(--surface-2); color: var(--ink); }
+.pill.alert { background: var(--alert-wash); border-color: var(--alert); }
+.pill.alert::before, .pill.ok::before, .pill.none::before { content: ""; width: 7px; height: 7px; border-radius: 50%; }
+.pill.alert::before { background: var(--alert); }
+.pill.ok::before { background: var(--good); }
+.pill.none::before { background: var(--muted); }
+details { background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; padding: 12px 16px; }
+details summary { cursor: pointer; font-weight: 600; }
+details .tech { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px 24px; margin-top: 12px; font-size: 13.5px; color: var(--ink-2); }
+details .tech h4 { margin: 0 0 4px; font-size: 13px; color: var(--ink); }
+details .tech ul { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+
+/* ---------- player ---------- */
+.player { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 16px; align-items: start; }
+.list { background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; padding: 8px; display: grid; gap: 2px; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 12px); max-height: calc(100vh - 24px); overflow-y: auto; }
+.list h3 { font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); padding: 10px 8px 4px; }
+.sc { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 8px; align-items: start; text-align: left; border: 0; background: none; padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+.sc:hover { background: var(--surface-2); }
+.sc[aria-pressed="true"] { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--ink); }
+.sc .id { font-family: var(--mono); font-size: 12px; color: var(--ink-2); padding-top: 1px; }
+.sc .t { font-size: 13.5px; font-weight: 500; line-height: 1.3; }
+.sc .x { display: block; font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; }
+.stage { display: grid; gap: 14px; min-width: 0; }
+.card { background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; padding: 16px; min-width: 0; }
+.sc-head { display: grid; gap: 8px; }
+.sc-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.sc-title .idbig { font-family: var(--mono); font-size: 14px; color: var(--ink-2); }
+.sc-title h2 { font-size: 21px; }
+.story { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; font-size: 14px; }
+.story h4 { margin: 0 0 3px; font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.story p { color: var(--ink-2); }
+.live { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px 22px; align-items: center; }
+.score { display: grid; gap: 4px; }
+.score .num { font-size: 56px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.score .num small { font-size: 18px; font-weight: 500; color: var(--muted); }
+.gauge { position: relative; height: 12px; border-radius: 4px; background: var(--surface-2); overflow: hidden; width: 100%; }
+.gauge .fill { position: absolute; inset: 0 auto 0 0; display: flex; gap: 2px; }
+.gauge .fill i { display: block; height: 100%; }
+.gauge .mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--ink); }
+.gauge-scale { position: relative; height: 16px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+.gauge-scale span { position: absolute; transform: translateX(-50%); }
+.status-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.alertbar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--hair); background: var(--surface-2); font-weight: 600; }
+.alertbar.on { background: var(--alert-wash); border-color: var(--alert); }
+.alertbar .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.alertbar.on .dot { background: var(--alert); box-shadow: 0 0 0 4px var(--alert-wash); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.btn { border: 1px solid var(--ink); background: var(--ink); color: var(--surface); border-radius: 8px; padding: 7px 14px; font-weight: 600; cursor: pointer; min-width: 92px; }
+.btn.ghost { background: transparent; color: var(--ink); border-color: var(--axis); min-width: 0; }
+.controls label { font-size: 13px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; }
+.controls select { border: 1px solid var(--axis); background: var(--surface); border-radius: 7px; padding: 5px 8px; }
+.scrub { flex: 1 1 200px; min-width: 160px; accent-color: var(--ink); }
+.clock { font-family: var(--mono); font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; min-width: 120px; text-align: right; }
+.live-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.lc { border: 1px solid var(--hair); border-radius: 9px; padding: 10px 12px; display: grid; gap: 4px; align-content: start; background: var(--surface); }
+.lc .h { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-weight: 600; }
+.lc .v { font-family: var(--mono); font-size: 13px; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); }
+.lc.on .v { background: var(--ink); color: var(--surface); }
+.lc .s { font-size: 13px; color: var(--ink-2); line-height: 1.35; }
+.why { font-size: 14px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); }
+.why b { font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--ink-2); align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend .line { width: 16px; height: 2px; background: var(--ink); border-radius: 1px; }
+.legend .band { width: 14px; height: 10px; border-radius: 2px; background: var(--state-wash); border: 1px solid var(--axis); }
+.legend .aband { width: 14px; height: 6px; border-radius: 2px; background: var(--alert); }
+.chart-box { position: relative; width: 100%; min-width: 0; }
+.chart-box svg { display: block; width: 100%; height: auto; touch-action: none; cursor: crosshair; }
+.chart-box svg text { font-family: var(--font); }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--hair); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; box-shadow: 0 6px 20px rgba(0,0,0,0.14); min-width: 170px; z-index: 5; }
+.tip .tt { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+.tip .row { display: grid; grid-template-columns: 14px auto minmax(0, 1fr); gap: 6px; align-items: center; }
+.tip .row b { font-variant-numeric: tabular-nums; }
+.tip .row i { display: block; width: 12px; height: 2px; border-radius: 1px; }
+.tip .row span { color: var(--ink-2); }
+.log-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.log { max-height: 300px; overflow-y: auto; display: grid; gap: 1px; align-content: start; background: var(--hair); border: 1px solid var(--hair); border-radius: 8px; }
+.ev { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 10px; padding: 7px 10px; background: var(--surface); font-size: 13px; }
+.ev .tm { font-family: var(--mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 1px; }
+.ev .con { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.ev .pl { color: var(--ink-2); font-size: 13px; margin-top: 1px; }
+.ev.now { background: var(--surface-2); }
+.ev.reject .con::before, .ev.alert .con::before, .ev.good .con::before, .ev.info .con::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 8px; vertical-align: 0; }
+.ev.reject .con::before { background: var(--muted); }
+.ev.alert .con::before { background: var(--alert); }
+.ev.good .con::before { background: var(--good); }
+.ev.info .con::before { background: var(--axis); }
+.log-empty { padding: 12px; background: var(--surface); color: var(--muted); font-size: 13px; }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--hair); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; min-width: 760px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+th { font-family: var(--mono); font-size: 11px; font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); background: var(--surface); position: sticky; top: 0; }
+tbody tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+.linkbtn { border: 1px solid var(--axis); background: var(--surface); border-radius: 6px; padding: 2px 8px; font-size: 12.5px; cursor: pointer; white-space: nowrap; margin: 0 4px 4px 0; font-family: var(--mono); }
+.linkbtn:hover { border-color: var(--ink); }
+tbody tr.rowlink { cursor: pointer; }
+tbody tr.rowlink:hover td { background: var(--surface-2); }
+footer { font-size: 13px; color: var(--ink-2); display: grid; gap: 6px; max-width: 90ch; }
+code { font-family: var(--mono); font-size: 0.92em; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+
+@media (max-width: 980px) {
+  .sensors, .live-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rule { grid-template-columns: minmax(0, 1fr); }
+  .player { grid-template-columns: minmax(0, 1fr); }
+  .list { position: static; max-height: none; grid-auto-flow: column; grid-auto-columns: minmax(210px, 1fr); overflow-x: auto; grid-template-rows: repeat(2, auto); }
+  .list h3 { display: none; }
+}
+@media (max-width: 560px) {
+  h1 { font-size: 28px; }
+  .sensors, .live-cards, .story { grid-template-columns: minmax(0, 1fr); }
+  .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live { grid-template-columns: minmax(0, 1fr); }
+  .ex { grid-template-columns: minmax(0, 1fr) auto; }
+  .ex .stack { display: none; }
+  .clock { text-align: left; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">VictimTag TAG-01 · ESP32-S3 · Life Probability Index</div>
+    <h1>LPI Simulator</h1>
+    <p class="lede">Twenty situations, from an empty void to a trapped victim, run through the tag's own detection code: the same
+      radar, CO₂, IMU and Fusion Core logic that runs on the ESP32-S3, fed with simulated sensor signals. Pick a situation and
+      press Play to watch the score build up, or stay at zero when it should.</p>
+    <div class="method" id="method"></div>
+  </header>
+
+  <section aria-labelledby="h-score">
+    <div class="sec-head">
+      <div class="eyebrow">How the score is built</div>
+      <h2 id="h-score">Four kinds of evidence, one score out of 100</h2>
+      <p>Each sensor adds a fixed number of points while its evidence holds. No single sensor can reach the alert line on its own,
+        so a false alarm from one sensor can never raise a victim alert.</p>
+    </div>
+    <div class="sensors" id="sensors"></div>
+    <div class="rule">
+      <div class="rule-card">
+        <h3>When the alert is raised</h3>
+        <div class="facts" id="facts"></div>
+        <p class="muted" style="font-size:13.5px">Nothing is scored while rescuers handle the tag, and for 60 s after it comes to rest,
+          so the people placing it are never counted as a victim.</p>
+      </div>
+      <div class="rule-card">
+        <h3>Examples</h3>
+        <div class="examples" id="examples"></div>
+      </div>
+    </div>
+    <details>
+      <summary>Technical details (thresholds and timings in the firmware)</summary>
+      <div class="tech" id="tech"></div>
+    </details>
+  </section>
+
+  <section aria-labelledby="h-player">
+    <div class="sec-head">
+      <div class="eyebrow">Scenario player</div>
+      <h2 id="h-player">Watch the evidence arrive, second by second</h2>
+    </div>
+    <div class="player">
+      <nav class="list" id="list" aria-label="Scenarios"></nav>
+      <div class="stage">
+        <div class="card sc-head">
+          <div class="sc-title">
+            <span class="idbig" id="sc-id"></span>
+            <h2 id="sc-title"></h2>
+            <span class="pill" id="sc-expect"></span>
+            <span class="pill ok" id="sc-result"></span>
+          </div>
+          <div class="story">
+            <div><h4>What happens</h4><p id="sc-story"></p></div>
+            <div><h4>What it shows</h4><p id="sc-lesson"></p></div>
+          </div>
+        </div>
+
+        <div class="card" style="display:grid;gap:14px">
+          <div class="live">
+            <div class="score">
+              <span class="eyebrow">Life Probability Index</span>
+              <span class="num"><span id="lpi">0</span><small> / 100</small></span>
+            </div>
+            <div style="display:grid;gap:8px;min-width:0">
+              <div class="gauge" aria-hidden="true"><div class="fill" id="gauge-fill"></div>
+                <span class="mark" style="left:60%"></span><span class="mark" style="left:75%"></span></div>
+              <div class="gauge-scale" aria-hidden="true"><span style="left:0;transform:none">0</span><span style="left:60%">60 hold</span><span style="left:75%">75 alert</span><span style="left:100%;transform:translateX(-100%)">100</span></div>
+              <div class="status-row">
+                <div class="alertbar" id="alertbar"><span class="dot"></span><span id="alert-text">No victim alert</span></div>
+                <span class="pill" id="state-pill"></span>
+              </div>
+            </div>
+          </div>
+          <div class="controls">
+            <button class="btn" id="play" type="button">Play</button>
+            <button class="btn ghost" id="restart" type="button">Restart</button>
+            <label for="speed">Speed <select id="speed"><option value="1">1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option><option value="20">20×</option></select></label>
+            <input class="scrub" id="scrub" type="range" min="0" max="100" step="1" value="0" aria-label="Scenario time">
+            <span class="clock" id="clock">0.0 s / 0 s</span>
+          </div>
+          <div class="live-cards" id="live-cards"></div>
+          <div class="why" id="why"></div>
+        </div>
+
+        <div class="card" style="display:grid;gap:10px">
+          <div class="legend" id="legend"></div>
+          <div class="chart-box" id="chart-box"><div class="tip" id="tip" hidden></div></div>
+        </div>
+
+        <div class="card">
+          <div class="log-head"><h3>Console messages</h3><span class="muted" style="font-size:12.5px">as printed by the tag, with what they mean</span></div>
+          <div class="log" id="log" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-false">
+    <div class="sec-head">
+      <div class="eyebrow">Eliminating false alarms</div>
+      <h2 id="h-false">Every source of a false alarm, and the layer that stops it</h2>
+      <p>Each row names something that could look like a victim, what the tag does about it, and the scenarios that show it.</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Could look like a victim</th><th>How the tag tells the difference</th><th>Stopped by</th><th>See it</th></tr></thead>
+      <tbody id="matrix"></tbody>
+    </table></div>
+  </section>
+
+  <section aria-labelledby="h-results">
+    <div class="sec-head">
+      <div class="eyebrow">Results</div>
+      <h2 id="h-results">All scenarios, as the tag's code handled them</h2>
+      <p id="results-sum"></p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>ID</th><th>Scenario</th><th>Expected</th><th>Highest LPI</th><th>Victim alert</th><th>Key evidence</th><th>Result</th></tr></thead>
+      <tbody id="results"></tbody>
+    </table></div>
+  </section>
+
+  <footer>
+    <p><b>Method.</b> <code>simulation/demo_scenarios.cpp</code> runs the radar parser and detector, the CO₂ detector, the IMU engine and
+      the Fusion Core exactly as extracted from <code>VictimTag_ESP32S3.ino</code>, wired as on the board (IMU 500 Hz, radar frames 10 Hz,
+      CO₂ every 5 s, fusion every 100 ms). The sensors are simulated: LD2410C frames byte by byte, the SCD40 with its 60 s response
+      time and noise, the MPU6050 with its filter, noise and offsets. Each scenario checks its own outcome.</p>
+    <p>Rebuild with <code>sh simulation/build_demo.sh</code>. Simulation shows the logic; the hardware tests T1–T12 on the real tag are
+      the acceptance evidence. Bench tests skip the 60 s hold-off with the <code>a</code> command, as these scenarios do unless noted.</p>
+  </footer>
+</div>
+
+<script id="demo-data" type="application/json">
+__DEMO_DATA__
+</script>
+<script>
+(function () {
+  "use strict";
+  const DATA = JSON.parse(document.getElementById("demo-data").textContent);
+  const C = DATA.constants;
+  const STEP = DATA.step;
+  const F = { HOLD: 1, WAIT: 2, STALE: 4, RSUPP: 8, LATCH: 16, RDOWN: 32, HELD: 64, PUFF: 128, ACCUM: 256, IMUMOVE: 512,
+              VIB: 1024, SHIFT: 2048, COLL: 4096, BREATH: 8192, PRES: 16384, TRACK: 32768, ALERT: 65536, RISING: 131072 };
+  const STATE = ["STARTING", "PLACING", "HOLD-OFF", "SETTLING", "ARMED"];
+  const STATE_TEXT = ["Starting", "Being handled", "Hold-off", "Settling after a fall", "Armed"];
+  const SERIES = [
+    { key: "presence", name: "Radar presence", pts: C.presence, bit: 1, cls: "s1", v: "--s1" },
+    { key: "breathing", name: "Radar breathing", pts: C.breathing, bit: 2, cls: "s2", v: "--s2" },
+    { key: "co2", name: "CO₂ rise", pts: C.co2, bit: 4, cls: "s3", v: "--s3" },
+    { key: "imu", name: "IMU movement", pts: C.imu, bit: 8, cls: "s4", v: "--s4" }
+  ];
+  const GROUPS = [["victim", "Victim present"], ["false", "False alarms rejected"], ["safety", "Safety and faults"]];
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const fmt = (v, d) => (Math.round(v * Math.pow(10, d)) / Math.pow(10, d)).toFixed(d);
+
+  // ---------------------------------------------------------------- static sections
+  $("method").append(
+    el("span", null, DATA.scenarios.length + " scenarios, each checked against its expected outcome"),
+    el("span", null, DATA.scenarios.filter((s) => s.result === "PASS").length + " of " + DATA.scenarios.length + " behaved as expected"),
+    el("span", null, "Firmware " + DATA.firmware.replace("_", " "))
+  );
+  const SENSOR_TEXT = [
+    ["A person stays in one place within " + fmt(C.rangeM, 0) + " m for " + C.radarConfirmS + " s (seen in " + C.radarDuty + " % of radar frames).",
+     "People walking past (moved more than " + fmt(C.walkM, 1) + " m), brief targets, anything beyond 3 m."],
+    ["A regular rise and fall of the person's radar energy at 8–40 breaths per minute (experimental).",
+     "Fans and machines (no rhythm), knocks and arm movements (left out of the analysis)."],
+    ["CO₂ rising at least " + C.co2Rate + " ppm/min for " + C.co2SustainS + " s and by " + C.co2MinRise + " ppm: a person breathing in a closed void.",
+     "Breath puffs on the sensor, slow drift, CO₂ left by rescuers or people passing by."],
+    ["A tap pattern (" + C.knocks + "+ sharp knocks with a human rhythm) or slow body movement felt by the tag.",
+     "Footsteps, machinery vibration, the tag being handled, debris settling."]
+  ];
+  SERIES.forEach((s, i) => {
+    const card = el("div", "sensor");
+    const top = el("div", "top");
+    const name = el("div", "name"); name.append(el("span", "sw " + s.cls), el("span", null, s.name));
+    top.append(name, el("span", "pts", "+" + s.pts));
+    const dl = el("dl");
+    dl.append(el("dt", null, "Earns points when"), el("dd", null, SENSOR_TEXT[i][0]), el("dt", null, "Ignores"), el("dd", null, SENSOR_TEXT[i][1]));
+    card.append(top, dl);
+    $("sensors").append(card);
+  });
+  [[C.alert, "LPI to raise the alert"], [C.confirmS + " s", "held that long first"], [C.hold, "alert stays on down to this"],
+   [C.clearS + " s", "below " + C.hold + " before it clears"]].forEach(([v, t]) => {
+    const f = el("div", "fact"); f.append(el("b", null, String(v)), el("span", null, t)); $("facts").append(f);
+  });
+  const EXAMPLES = [
+    [[1, 2], "Person still in front of the radar", false, "could be a rescuer standing still"],
+    [[1, 2, 8], "Same person, knocking", true, "conscious victim"],
+    [[1, 2, 4], "Presence, breathing, CO₂ rising", true, "unconscious victim"],
+    [[4], "CO₂ rising only", false, "one sensor is never enough"]
+  ];
+  EXAMPLES.forEach(([bits, label, alert, note]) => {
+    const total = bits.reduce((a, b) => a + SERIES.find((s) => s.bit === b).pts, 0);
+    const row = el("div", "ex");
+    const bar = el("div", "stack");
+    bits.forEach((b) => { const s = SERIES.find((x) => x.bit === b); const i = el("i"); i.style.width = (s.pts * 1.2) + "px"; i.style.background = "var(" + s.v + ")"; bar.append(i); });
+    const txt = el("div"); txt.append(el("div", null, label), el("div", "sum", bits.map((b) => SERIES.find((s) => s.bit === b).pts).join(" + ") + " = " + total + " · " + note));
+    row.append(bar, txt, el("span", "pill " + (alert ? "alert" : "none"), alert ? "Alert" : "No alert"));
+    $("examples").append(row);
+  });
+  const TECH = [
+    ["Radar (HLK-LD2410C)", ["Gates of 0.75 m; targets beyond " + fmt(C.rangeM, 1) + " m ignored", "Presence: " + C.radarConfirmS + " s, " + C.radarDuty + " % of 100 ms slots",
+      "Walking: smoothed distance changes by more than " + fmt(C.walkM, 1) + " m", "A confirmed still person is held " + C.holdS + " s if the return fades",
+      "Breathing: 32 s window at 5 Hz, autocorrelation, 3 analyses agreeing within ±20 %; movement bursts left out"]],
+    ["CO₂ (SCD40)", ["Kalman filter → Haar wavelet denoising → least-squares rate", "Rise: ≥ " + C.co2Rate + " ppm/min for " + C.co2SustainS + " s and +" + C.co2MinRise + " ppm",
+      "Puff: jump ≥ " + C.puffJump + " ppm between two readings blocks CO₂ for " + C.puffBlockS + " s", "After a passer-by: must keep rising " + C.co2SustainS + " s once their breath has cleared (" + C.passerS + " s)"]],
+    ["IMU (MPU6050, 500 Hz)", ["Knocks: frequency, sharp onset, fast decay, human rhythm", "Pattern: " + C.knocks + "+ knocks; flag held 15 s", "Vibration: continuous energy → knocks paused, radar ignored",
+      "Structural shift: lasting tilt ≥ " + C.shiftDeg + "°; collapse: free fall ≥ 80 ms + impact"]],
+    ["Fusion Core", ["Alert: LPI ≥ " + C.alert + " for " + C.confirmS + " s; held while ≥ " + C.hold + "; cleared after " + C.clearS + " s below", "Hold-off: " + C.holdoffS + " s after the tag comes to rest",
+      "Settling: " + C.settleS + " s after a fall; an active alert is kept", "Evidence from before arming counts only if new evidence follows"]]
+  ];
+  TECH.forEach(([h, items]) => { const d = el("div"); d.append(el("h4", null, h)); const ul = el("ul"); items.forEach((t) => ul.append(el("li", null, t))); d.append(ul); $("tech").append(d); });
+
+  // ---------------------------------------------------------------- event wording
+  const KNOCK_WHY = { LOW_FREQUENCY: "a soft, low-frequency thump (footstep or handling)", TOO_LONG: "too long for a knock", NO_ONSET: "no sharp onset",
+    BUZZ: "a buzz, like a machine", ECHO: "an echo of the previous knock", VIBRATION: "during vibration", VIBRATION_HOLDOFF: "just after vibration",
+    HANDLING: "while the tag was being handled", IMPACT: "during an impact", TILT: "the tag tilted", TOO_FEW: "too few knocks", PERIODIC: "machine-like regular timing",
+    BOUNCE: "a bouncing object", TOO_SHORT: "too short", TOO_LARGE: "too large a movement", SETTLING: "the tag was still settling", OSCILLATION: "an oscillation, not a body movement",
+    NO_ROTATION: "no matching rotation", SHIFT: "a structural shift" };
+  function describe(e, sc) {
+    const [t, src, name, reason, n, v1, v2] = e;
+    const target = (n & 4) ? "stationary (gate energy)" : ["none", "moving", "stationary", "moving + stationary"][n & 3];
+    switch (name) {
+      case "TAG_STATE":
+        if (n === 1) return ["info", "[FUSION] Tag is being handled - scoring paused", "The IMU feels the tag moving. Nothing counts while people handle it."];
+        if (n === 2) return ["info", "[FUSION] Tag placed and still - " + fmt(v1, 0) + " s hold-off", "Rescuers get " + C.holdoffS + " s to step away before anything is scored."];
+        if (n === 3) return ["info", "[FUSION] Tag fell (secondary collapse) - " + fmt(v1, 0) + " s settling", "Scoring pauses while the tag settles. An active alert stays on."];
+        if (n === 4) return ["good", "[FUSION] TAG ARMED - victim detection active", sc.armedByKey && t < 1 ? "Armed with the 'a' key, as on the bench." : "The hold-off is over: evidence now scores."];
+        return ["info", "[FUSION] State " + n, ""];
+      case "PRESENCE_ON": return ["good", "[RADAR] PRESENCE CONFIRMED: " + target + " target at " + fmt(v1, 2) + " m, stable for " + fmt(v2, 0) + " s", "A target stayed in one place for " + C.radarConfirmS + " s: worth +" + C.presence + "."];
+      case "PRESENCE_OFF": return ["info", "[RADAR] Presence ended after " + fmt(v1, 0) + " s", "The target left or is no longer seen."];
+      case "PRESENCE_REJECTED":
+        if (reason === "WALKING") return ["reject", "[RADAR-REJECT] Target moved " + fmt(v1, 1) + " m in " + fmt(v2, 0) + " s - a person walking past, not counted", "It moved more than " + fmt(C.walkM, 1) + " m: a passer-by, not a trapped person."];
+        if (reason === "TRANSIENT") return ["reject", "[RADAR-REJECT] Target at " + fmt(v2, 2) + " m seen for only " + fmt(v1, 1) + " s (needs " + C.radarConfirmS + " s) - passer-by", "Too brief to be a trapped person."];
+        return ["reject", "[RADAR-REJECT] Target seen in only " + fmt(v1, 0) + " % of the time - too intermittent", "A flickering return is not a stable person."];
+      case "BREATHING_ON": return ["good", "[RADAR] BREATHING RHYTHM: " + fmt(v1, 1) + " /min (quality " + fmt(v2, 2) + ")", "A regular breathing rhythm in the target's radar energy: worth +" + C.breathing + "."];
+      case "BREATHING_OFF": return ["info", "[RADAR] Breathing rhythm lost after " + fmt(v1, 0) + " s", ""];
+      case "CO2_RISE_ON": return ["good", "[CO2] CO2 ACCUMULATION: +" + fmt(v1, 1) + " ppm/min sustained for " + fmt(e[7], 0) + " s (+" + fmt(v2, 0) + " ppm)", "CO₂ keeps rising like a void filling with someone's breath: worth +" + C.co2 + " once the fusion accepts it."];
+      case "CO2_RISE_OFF": return ["info", "[CO2] CO2 accumulation ended (peak " + fmt(v1, 0) + " ppm)", ""];
+      case "CO2_REJECTED":
+        if (reason === "PUFF") return ["reject", "[CO2-REJECT] Breath puff on the sensor (+" + fmt(v1, 0) + " ppm in one reading) - a rescuer's breath, not counted", "A void never fills that fast. CO₂ evidence is blocked for " + C.puffBlockS / 60 + " minutes."];
+        if (reason === "SHORT_RISE") return ["reject", "[CO2-REJECT] CO2 rise lasted only " + fmt(v1, 0) + " s (+" + fmt(v2, 0) + " ppm) - not counted", "A victim's CO₂ keeps rising for minutes."];
+        return ["reject", "[CO2-REJECT] CO2 rose for " + fmt(v1, 0) + " s but only by " + fmt(v2, 0) + " ppm, or was decaying - not counted", ""];
+      case "CO2_BAND": return ["info", "[CO2] Environment band changed (" + fmt(v1, 0) + " ppm)", ""];
+      case "FUSION_IGNORED":
+        if (reason === "TAP_GROUP") return ["reject", "[FUSION] Tap group " + n + " - the IMU points need another group (pause, then tap again)", "One group of knocks could be a bumped table or a machine; a victim keeps signalling."];
+        if (reason === "TAP_VIBRATION") return ["reject", "[FUSION] Tap group ignored: vibration ended " + fmt(v1, 1) + " s ago", "Knocks right after machinery are not trusted."];
+        return ["reject", "[FUSION] CO2 rise on hold: people passed or moved near the tag " + fmt(v1, 0) + " s ago (their breath)", "It counts only if CO₂ is still rising " + C.co2SustainS + " s after their breath has cleared."];
+      case "ALERT_ON": {
+        const parts = SERIES.filter((s) => v1 & s.bit).map((s) => s.name.toLowerCase()).join(" + ");
+        return ["alert", "[ALERT] *** VICTIM ALERT *** LPI " + n + " / 100 (" + parts + ")", "Independent sensors agree and the LPI held ≥ " + C.alert + " for " + C.confirmS + " s."];
+      }
+      case "ALERT_OFF": return ["info", reason === "HANDLED" ? "[ALERT] Victim alert cleared - the tag was picked up" : "[ALERT] Victim alert cleared after " + fmt(v1, 0) + " s (LPI below " + C.hold + " for " + C.clearS + " s)", ""];
+      case "RADAR_FAULT": return ["reject", "[FAULT] Radar silent for 2 s - reconnecting; IMU and CO2 continue", "Its old evidence is dropped, so no stale +" + C.presence + " is kept."];
+      case "RADAR_RECOVERED": return ["good", "[RECOVERY] Radar reporting again - re-configuring", "Presence must be confirmed again from fresh frames."];
+      case "KNOCK": return ["info", "[IMU] Knock " + n, ""];
+      case "TAP_PATTERN": return ["good", "[IMU] TAP PATTERN: " + n + " knocks in " + fmt(v1, 1) + " s - someone is signalling", "Sharp knocks with a human rhythm: worth +" + C.imu + "."];
+      case "KNOCK_REJECTED": return ["reject", "[IMU-REJECT] Impact rejected: " + (KNOCK_WHY[reason] || reason.toLowerCase()), "Not a knock, so it cannot start a tap pattern."];
+      case "PATTERN_REJECTED": return ["reject", "[IMU-REJECT] Knock sequence rejected: " + (KNOCK_WHY[reason] || reason.toLowerCase()), ""];
+      case "PATTERN_WITHDRAWN": return ["reject", "[IMU-REJECT] Tap pattern withdrawn: " + (KNOCK_WHY[reason] || reason.toLowerCase()), ""];
+      case "BODY_REJECTED": return ["reject", "[IMU-REJECT] Movement rejected: " + (KNOCK_WHY[reason] || reason.toLowerCase()), "Not a victim's body movement."];
+      case "BODY_MOVEMENT": return ["good", "[IMU] BODY MOVEMENT confirmed", "Slow, reversible movement of the debris: worth +" + C.imu + "."];
+      case "VIBRATION_ON": return ["reject", "[IMU] Ambient vibration detected - knocks paused, radar ignored", "A machine, not a person: nothing it causes is counted."];
+      case "VIBRATION_OFF": return ["info", "[IMU] Ambient vibration ended", "The radar must see its target again for " + C.radarConfirmS + " s before it counts."];
+      case "STRUCTURAL_SHIFT": return ["alert", "[IMU] STRUCTURAL SHIFT: tilt " + fmt(v1, 1) + "°", "Safety warning for rescuers: the debris moved. Not a sign of life."];
+      case "COLLAPSE": return ["alert", "[IMU] SECONDARY COLLAPSE: free fall " + fmt(v1, 0) + " ms, impact " + fmt(v2, 1) + " g", "Safety warning for rescuers: the tag fell."];
+      default: return ["info", name, ""];
+    }
+  }
+
+  // ---------------------------------------------------------------- scenario list
+  const list = $("list");
+  const buttons = {};
+  GROUPS.forEach(([g, label]) => {
+    list.append(el("h3", null, label));
+    DATA.scenarios.filter((s) => s.group === g).forEach((s) => {
+      const b = el("button", "sc");
+      b.type = "button";
+      b.setAttribute("aria-pressed", "false");
+      const t = el("span", "t", s.title);
+      t.append(el("span", "x", s.expect));
+      b.append(el("span", "id", s.id), t);
+      b.addEventListener("click", () => load(s.id, true));
+      buttons[s.id] = b;
+      list.append(b);
+    });
+  });
+
+  // ---------------------------------------------------------------- player state
+  let sc = null, n = 0, tNow = 0, playing = false, speed = 5, lastTs = 0, rows = [], lastShown = -1;
+  const lpiAt = (k) => sc.series.lpi[k];
+  const idxAt = (t) => Math.max(0, Math.min(n - 1, Math.round(t / STEP)));
+
+  function load(id, scrollIntoPlayer) {
+    const s = DATA.scenarios.find((x) => x.id === id) || DATA.scenarios[0];
+    sc = s;
+    n = s.series.lpi.length;
+    Object.entries(buttons).forEach(([k, b]) => b.setAttribute("aria-pressed", k === s.id ? "true" : "false"));
+    $("sc-id").textContent = s.id;
+    $("sc-title").textContent = s.title;
+    const exp = $("sc-expect");
+    exp.textContent = s.expect;
+    exp.className = "pill " + (/alert/i.test(s.expect) && !/\bno\b[^.]*alert/i.test(s.expect) ? "alert" : "none");
+    $("sc-result").textContent = s.result === "PASS" ? "Behaved as expected" : "Did not behave as expected";
+    $("sc-story").textContent = s.story;
+    $("sc-lesson").textContent = s.lesson;
+    speed = s.seconds <= 30 ? 2 : s.seconds <= 130 ? 5 : 10;
+    $("speed").value = String(speed);
+    $("scrub").max = String(s.seconds * 10);
+    buildLog();
+    pause();
+    seek(0);
+    drawChart();
+    try { history.replaceState(null, "", "#" + s.id); } catch (err) { /* sandboxed */ }
+    if (scrollIntoPlayer && window.matchMedia("(max-width: 980px)").matches) $("sc-title").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function seek(t) {
+    tNow = Math.max(0, Math.min(sc.seconds, t));
+    renderFrame();
+  }
+
+  function play() {
+    if (tNow >= sc.seconds - 0.01) tNow = 0;
+    playing = true;
+    $("play").textContent = "Pause";
+    lastTs = performance.now();
+    requestAnimationFrame(tick);
+  }
+  function pause() { playing = false; $("play").textContent = "Play"; }
+  function tick(ts) {
+    if (!playing) return;
+    const dt = Math.min(0.1, (ts - lastTs) / 1000);
+    lastTs = ts;
+    tNow += dt * speed;
+    if (tNow >= sc.seconds) { tNow = sc.seconds; renderFrame(); pause(); return; }
+    renderFrame();
+    requestAnimationFrame(tick);
+  }
+  $("play").addEventListener("click", () => (playing ? pause() : play()));
+  $("restart").addEventListener("click", () => { seek(0); play(); });
+  $("speed").addEventListener("change", (e) => { speed = Number(e.target.value); });
+  $("scrub").addEventListener("input", (e) => { pause(); seek(Number(e.target.value) / 10); });
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+    if (e.key === " ") { e.preventDefault(); playing ? pause() : play(); }
+    if (e.key === "ArrowRight") { pause(); seek(tNow + 1); }
+    if (e.key === "ArrowLeft") { pause(); seek(tNow - 1); }
+  });
+
+  // ---------------------------------------------------------------- live readout
+  function sensorStatus(k) {
+    const s = sc.series, fl = s.flags[k], comp = s.comp[k], armed = s.st[k] === 4;
+    const d = s.dist[k], out = [];
+    // radar presence
+    let p;
+    if (fl & F.RDOWN) p = "Radar not responding - evidence dropped";
+    else if ((fl & F.RSUPP) && (fl & F.VIB)) p = "Ignored: the tag is vibrating";
+    else if (fl & F.RSUPP) p = "Ignored until the radar sees the target again after vibration";
+    else if ((fl & F.PRES) && (fl & F.HELD)) p = "Held at " + fmt(d, 2) + " m - no return right now";
+    else if (fl & F.PRES) p = "Person at " + fmt(d, 2) + " m";
+    else if (fl & F.TRACK) p = "Following a target at " + fmt(d, 2) + " m - confirming";
+    else p = "No target within " + fmt(C.rangeM, 0) + " m";
+    out.push(p);
+    // breathing
+    out.push((fl & F.BREATH) ? "Rhythm " + fmt(s.bpm[k], 1) + " breaths/min" : (fl & F.PRES) ? "Searching for a rhythm" : "Needs a confirmed presence");
+    // co2
+    let c;
+    const ppm = fmt(s.ppm[k], 0) + " ppm", rate = (s.rate[k] >= 0 ? "+" : "") + fmt(s.rate[k], 1) + " ppm/min";
+    if (comp & 4) c = "Counted: " + ppm + ", rising " + rate;
+    else if (fl & F.HOLD) c = "On hold: people passed. Must keep rising (+" + Math.max(0, s.gain[k]) + " of " + C.co2MinRise + " ppm" + (s.wait[k] ? ", " + s.wait[k] + " s to go" : "") + ")";
+    else if (fl & F.WAIT) c = "Rise began before arming. Must keep rising (+" + Math.max(0, s.gain[k]) + " of " + C.co2MinRise + " ppm" + (s.wait[k] ? ", " + s.wait[k] + " s to go" : "") + ")";
+    else if (fl & F.PUFF) c = "Breath puff on the sensor - ignored for " + C.puffBlockS / 60 + " min";
+    else if ((fl & F.ACCUM) && !armed) c = "Accumulating (" + ppm + ") - not scored before arming";
+    else if (fl & F.RISING) c = "Rising " + rate + " - must last " + C.co2SustainS + " s";
+    else c = ppm + ", stable (" + rate + ")";
+    out.push(c);
+    // imu
+    let m;
+    if (fl & F.COLL) m = "Secondary collapse - safety alert";
+    else if (comp & 8) m = "Tap pattern - someone is signalling";
+    else if (fl & F.STALE) m = "Movement from before arming - ignored";
+    else if (fl & F.VIB) m = "Vibration - knocks not counted";
+    else if (fl & F.SHIFT) m = "Structural shift - safety alert";
+    else if ((fl & F.IMUMOVE) && !armed) m = "Movement - not scored before arming";
+    else m = "Quiet";
+    out.push(m);
+    return out;
+  }
+
+  function why(k) {
+    const s = sc.series, st = s.st[k], comp = s.comp[k], lpi = s.lpi[k], fl = s.flags[k];
+    if (st !== 4) {
+      const msg = { 0: "The IMU is starting up.", 1: "People are handling the tag, so nothing is scored.",
+        2: "Hold-off: rescuers are stepping away, so nothing is scored yet.", 3: "The tag fell and is settling for " + C.settleS + " s." }[st];
+      return "<b>Not armed.</b> " + msg + ((fl & F.LATCH) ? " The victim alert is kept on through the fall." : "");
+    }
+    const parts = SERIES.filter((x) => comp & x.bit);
+    if (!parts.length) return "<b>LPI 0.</b> Nothing that looks like a victim is being counted.";
+    const sum = parts.map((x) => x.pts + " (" + x.name.toLowerCase() + ")").join(" + ") + " = " + lpi;
+    if (fl & F.ALERT) return "<b>VICTIM ALERT.</b> " + sum + ". " + (parts.length >= 3 ? "Three independent sensors agree." : "Two independent sensor types agree.");
+    if (lpi >= C.alert) return "<b>LPI " + lpi + ".</b> " + sum + ". It must stay ≥ " + C.alert + " for " + C.confirmS + " s before the alert is raised.";
+    if (parts.every((x) => x.bit <= 2)) return "<b>LPI " + lpi + ".</b> " + sum + ". The radar alone cannot reach " + C.alert + ": a rescuer standing still looks the same, so a second sensor is needed.";
+    return "<b>LPI " + lpi + ".</b> " + sum + ". Below " + C.alert + ": more independent evidence is needed for an alert.";
+  }
+
+  const liveCards = SERIES.map((s) => {
+    const c = el("div", "lc");
+    const h = el("div", "h");
+    const nm = el("span"); nm.style.display = "flex"; nm.style.alignItems = "center"; nm.style.gap = "6px";
+    nm.append(el("span", "sw " + s.cls), el("span", null, s.name));
+    const v = el("span", "v", "+0");
+    h.append(nm, v);
+    const st = el("div", "s", "");
+    c.append(h, st);
+    $("live-cards").append(c);
+    return { c, v, st };
+  });
+
+  function renderFrame() {
+    if (!sc) return;
+    const k = idxAt(tNow), s = sc.series, comp = s.comp[k], lpi = s.lpi[k], fl = s.flags[k];
+    $("lpi").textContent = String(lpi);
+    const gf = $("gauge-fill");
+    gf.replaceChildren();
+    SERIES.forEach((x) => { if (comp & x.bit) { const i = el("i"); i.style.width = "calc(" + x.pts + "% - 2px)"; i.style.background = "var(" + x.v + ")"; gf.append(i); } });
+    gf.style.width = "100%";
+    const ab = $("alertbar");
+    const on = !!(fl & F.ALERT);
+    ab.classList.toggle("on", on);
+    $("alert-text").textContent = on ? ((fl & F.LATCH) ? "VICTIM ALERT - kept through the fall" : "VICTIM ALERT") : "No victim alert";
+    const sp = $("state-pill");
+    sp.textContent = STATE_TEXT[s.st[k]];
+    sp.className = "pill " + (s.st[k] === 4 ? "ok" : "none");
+    const stat = sensorStatus(k);
+    SERIES.forEach((x, i) => {
+      const lc = liveCards[i];
+      const active = !!(comp & x.bit);
+      lc.c.classList.toggle("on", active);
+      lc.v.textContent = "+" + (active ? x.pts : 0);
+      lc.st.textContent = stat[i];
+    });
+    $("why").innerHTML = why(k);
+    $("clock").textContent = fmt(tNow, 1) + " s / " + sc.seconds + " s";
+    $("scrub").value = String(Math.round(tNow * 10));
+    movePlayhead();
+    showLog();
+  }
+
+  // ---------------------------------------------------------------- event log
+  function buildLog() {
+    const log = $("log");
+    log.replaceChildren();
+    rows = [];
+    const evs = sc.events;
+    for (let i = 0; i < evs.length; i++) {
+      const e = evs[i];
+      const [kind, con, plain] = describe(e, sc);
+      const prev = rows[rows.length - 1];
+      // repeated knock rejections and knocks fold into one line
+      if (prev && prev.key === e[2] + e[3] && (e[2] === "KNOCK_REJECTED" || e[2] === "KNOCK") && e[0] - prev.tEnd < 8) {
+        prev.count++;
+        prev.tEnd = e[0];
+        prev.con.textContent = e[2] === "KNOCK" ? "[IMU] " + prev.count + " knocks" : prev.base + " (×" + prev.count + ")";
+        continue;
+      }
+      const row = el("div", "ev " + kind);
+      const tm = el("div", "tm", fmt(e[0], 1) + " s");
+      const body = el("div");
+      const c = el("div", "con", con);
+      body.append(c);
+      if (plain) body.append(el("div", "pl", plain));
+      row.append(tm, body);
+      row.hidden = true;
+      log.append(row);
+      rows.push({ row, t: e[0], tEnd: e[0], key: e[2] + e[3], count: 1, con: c, base: con });
+    }
+    const empty = el("div", "log-empty", "No messages yet. Press Play.");
+    empty.id = "log-empty";
+    log.prepend(empty);
+    lastShown = -1;
+  }
+  function showLog() {
+    let shown = -1;
+    rows.forEach((r, i) => { const vis = r.t <= tNow + 1e-6; r.row.hidden = !vis; r.row.classList.remove("now"); if (vis) shown = i; });
+    $("log-empty").hidden = shown >= 0;
+    if (shown >= 0) rows[shown].row.classList.add("now");
+    if (shown !== lastShown) {
+      const log = $("log");
+      log.scrollTop = log.scrollHeight;
+      lastShown = shown;
+    }
+  }
+
+  // ---------------------------------------------------------------- chart
+  const box = $("chart-box"), tip = $("tip");
+  let geo = null;
+  const NS = "http://www.w3.org/2000/svg";
+  const sv = (tag, attrs, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.append(e); return e; };
+
+  function lanesFor(segs) {
+    const lanes = [];
+    return segs.map((g) => {
+      let l = 0;
+      while (lanes[l] !== undefined && lanes[l] > g.t0 + 0.01) l++;
+      lanes[l] = g.t1;
+      return Object.assign({ lane: l }, g);
+    });
+  }
+
+  function legend() {
+    const lg = $("legend");
+    lg.replaceChildren();
+    SERIES.forEach((s) => { const sp = el("span"); sp.append(el("span", "sw " + s.cls), el("span", null, s.name + " +" + s.pts)); lg.append(sp); });
+    const l1 = el("span"); l1.append(el("span", "line"), el("span", null, "LPI total")); lg.append(l1);
+    const l2 = el("span"); l2.append(el("span", "band"), el("span", null, "Not armed (nothing scored)")); lg.append(l2);
+    const l3 = el("span"); l3.append(el("span", "aband"), el("span", null, "Victim alert")); lg.append(l3);
+  }
+  legend();
+
+  function drawChart() {
+    if (!sc) return;
+    const W = Math.max(300, box.clientWidth);
+    const narrow = W < 560;
+    const s = sc.series, T = sc.seconds;
+    const segs = lanesFor(sc.segs);
+    const nl = Math.max(1, ...segs.map((g) => g.lane + 1));
+    const padL = narrow ? 34 : 44, padR = 10;
+    const trackH = nl * 20 + 6;
+    const mainTop = trackH + 18, mainH = narrow ? 170 : 220;
+    const co2Top = mainTop + mainH + 26, co2H = 64;
+    const radTop = co2Top + co2H + 22, radH = 52;
+    const imuTop = radTop + radH + 20, imuH = 22;
+    const H = imuTop + imuH + 26;
+    const x = (t) => padL + (t / T) * (W - padL - padR);
+    const yMain = (v) => mainTop + mainH - (v / 100) * mainH;
+    const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Timeline of the LPI and the sensors for " + sc.title });
+    const ink = css("--ink"), ink2 = css("--ink-2"), muted = css("--muted"), hair = css("--hair"), axis = css("--axis"),
+      surface = css("--surface"), surface2 = css("--surface-2"), alertC = css("--alert"), wash = css("--state-wash");
+    const label = (tx, ty, text, opts) => { const t = sv("text", Object.assign({ x: tx, y: ty, fill: muted, "font-size": 11 }, opts || {}), svg); t.textContent = text; return t; };
+
+    // scene track
+    label(padL, 11, "WHAT IS HAPPENING", { "font-size": 10, "letter-spacing": "0.06em" });
+    segs.forEach((g) => {
+      const x0 = x(g.t0), x1 = Math.max(x(g.t1), x0 + 4), y0 = 16 + g.lane * 20;
+      sv("rect", { x: x0, y: y0, width: x1 - x0, height: 17, rx: 4, fill: surface2, stroke: axis, "stroke-width": 1 }, svg);
+      const room = (x1 - x0 - 10) / 6.1;
+      if (room >= 3) {
+        const txt = g.text.length > room ? g.text.slice(0, Math.max(1, Math.floor(room) - 1)) + "…" : g.text;
+        label(x0 + 5, y0 + 12.5, txt, { fill: ink, "font-size": 11 });
+      }
+    });
+
+    // main panel: state bands, grid, thresholds
+    let k0 = 0;
+    for (let k = 1; k <= n; k++) {
+      if (k === n || s.st[k] !== s.st[k0]) {
+        if (s.st[k0] !== 4) {
+          const xa = x(k0 * STEP), xb = x(Math.min(T, k * STEP));
+          sv("rect", { x: xa, y: mainTop, width: Math.max(1, xb - xa), height: mainH, fill: wash }, svg);
+          if (xb - xa > 46) label(xa + 5, mainTop + mainH - 6, STATE[s.st[k0]], { fill: ink2, "font-size": 10, "letter-spacing": "0.05em" });
+        }
+        k0 = k;
+      }
+    }
+    [0, 25, 50, 100].forEach((v) => {
+      sv("line", { x1: padL, x2: W - padR, y1: yMain(v), y2: yMain(v), stroke: hair, "stroke-width": 1 }, svg);
+      label(padL - 6, yMain(v) + 4, String(v), { "text-anchor": "end" });
+    });
+    [[C.alert, "Alert " + C.alert], [C.hold, "Hold " + C.hold]].forEach(([v, t]) => {
+      sv("line", { x1: padL, x2: W - padR, y1: yMain(v), y2: yMain(v), stroke: ink2, "stroke-width": 1, opacity: 0.55 }, svg);
+      label(padL - 6, yMain(v) + 4, String(v), { "text-anchor": "end", fill: ink2 });
+      label(W - padR - 4, yMain(v) - 4, t, { "text-anchor": "end", fill: ink2, "font-size": 10.5 });
+    });
+
+    // stacked step areas (fixed order: presence, breathing, CO2, IMU)
+    const cum = (k, upto) => { let v = 0; for (let i = 0; i <= upto; i++) if (s.comp[k] & SERIES[i].bit) v += SERIES[i].pts; return v; };
+    SERIES.forEach((ser, si) => {
+      let top = "", bottom = [];
+      for (let k = 0; k < n; k++) {
+        const xa = x(k * STEP), xb = x(Math.min(T, (k + 1) * STEP));
+        const hi = yMain(cum(k, si)), lo = yMain(si ? cum(k, si - 1) : 0);
+        top += (k ? "L" : "M") + xa.toFixed(1) + " " + hi.toFixed(1) + "L" + xb.toFixed(1) + " " + hi.toFixed(1);
+        bottom.push(xb.toFixed(1) + " " + lo.toFixed(1), xa.toFixed(1) + " " + lo.toFixed(1));
+      }
+      const d = top + "L" + bottom.reverse().join("L") + "Z";
+      sv("path", { d, fill: css(ser.v), "fill-opacity": 0.34, stroke: "none" }, svg);
+    });
+    // LPI total line
+    let dl = "";
+    for (let k = 0; k < n; k++) {
+      const xa = x(k * STEP), xb = x(Math.min(T, (k + 1) * STEP)), y = yMain(s.lpi[k]);
+      dl += (k ? "L" : "M") + xa.toFixed(1) + " " + y.toFixed(1) + "L" + xb.toFixed(1) + " " + y.toFixed(1);
+    }
+    sv("path", { d: dl, fill: "none", stroke: ink, "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+    // alert band
+    k0 = -1;
+    for (let k = 0; k <= n; k++) {
+      const on = k < n && (s.flags[k] & F.ALERT);
+      if (on && k0 < 0) k0 = k;
+      if (!on && k0 >= 0) {
+        const xa = x(k0 * STEP), xb = x(Math.min(T, k * STEP));
+        sv("rect", { x: xa, y: mainTop - 9, width: Math.max(2, xb - xa), height: 6, rx: 2, fill: alertC }, svg);
+        label(xa + 2, mainTop - 12, "VICTIM ALERT", { fill: ink, "font-size": 10, "font-weight": 600, "letter-spacing": "0.05em" });
+        k0 = -1;
+      }
+    }
+    label(4, mainTop + mainH / 2, "LPI", { "font-size": 10, transform: "rotate(-90 " + 10 + " " + (mainTop + mainH / 2) + ")", "text-anchor": "middle" });
+
+    // CO2 strip
+    let lo = Infinity, hi = -Infinity;
+    for (let k = 0; k < n; k++) { lo = Math.min(lo, s.ppm[k]); hi = Math.max(hi, s.ppm[k]); }
+    if (hi - lo < 60) { const m = (hi + lo) / 2; lo = m - 30; hi = m + 30; }
+    const yC = (v) => co2Top + co2H - ((v - lo) / (hi - lo)) * co2H;
+    label(padL, co2Top - 7, "CO₂ READING (ppm)", { "font-size": 10, "letter-spacing": "0.06em" });
+    k0 = -1;
+    for (let k = 0; k <= n; k++) {
+      const on = k < n && (s.flags[k] & F.ACCUM);
+      if (on && k0 < 0) k0 = k;
+      if (!on && k0 >= 0) { sv("rect", { x: x(k0 * STEP), y: co2Top, width: Math.max(1, x(k * STEP) - x(k0 * STEP)), height: co2H, fill: css("--s3"), "fill-opacity": 0.1 }, svg); k0 = -1; }
+    }
+    [lo, hi].forEach((v) => { sv("line", { x1: padL, x2: W - padR, y1: yC(v), y2: yC(v), stroke: hair, "stroke-width": 1 }, svg); label(padL - 6, yC(v) + 4, String(Math.round(v)), { "text-anchor": "end" }); });
+    let dc = "";
+    for (let k = 0; k < n; k++) dc += (k ? "L" : "M") + x(k * STEP).toFixed(1) + " " + yC(s.ppm[k]).toFixed(1);
+    sv("path", { d: dc, fill: "none", stroke: css("--s3"), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+
+    // radar strip: target distance
+    const yR = (m) => radTop + radH - (m / 3) * radH;
+    label(padL, radTop - 7, "RADAR TARGET DISTANCE (m)", { "font-size": 10, "letter-spacing": "0.06em" });
+    [0, 1.5, 3].forEach((m) => { sv("line", { x1: padL, x2: W - padR, y1: yR(m), y2: yR(m), stroke: hair, "stroke-width": 1 }, svg); label(padL - 6, yR(m) + 4, String(m), { "text-anchor": "end" }); });
+    k0 = -1;
+    for (let k = 0; k <= n; k++) {
+      const down = k < n && (s.flags[k] & F.RDOWN);
+      if (down && k0 < 0) k0 = k;
+      if (!down && k0 >= 0) {
+        const xa = x(k0 * STEP), xb = x(k * STEP);
+        sv("rect", { x: xa, y: radTop, width: Math.max(1, xb - xa), height: radH, fill: alertC, "fill-opacity": 0.12 }, svg);
+        if (xb - xa > 60) label(xa + 4, radTop + 12, "radar silent", { fill: ink2, "font-size": 10 });
+        k0 = -1;
+      }
+    }
+    const pres = css("--s1");
+    for (let k = 0; k < n; k++) {
+      if (s.dist[k] < 0) continue;
+      const solid = s.flags[k] & F.PRES;
+      sv("circle", { cx: x(k * STEP).toFixed(1), cy: yR(Math.min(3, s.dist[k])).toFixed(1), r: 2.2, fill: solid ? pres : surface, stroke: pres, "stroke-width": solid ? 0 : 1 }, svg);
+    }
+
+    // IMU lane
+    label(padL, imuTop - 6, "IMU EVENTS", { "font-size": 10, "letter-spacing": "0.06em" });
+    sv("line", { x1: padL, x2: W - padR, y1: imuTop + imuH / 2, y2: imuTop + imuH / 2, stroke: hair, "stroke-width": 1 }, svg);
+    k0 = -1;
+    for (let k = 0; k <= n; k++) {
+      const v = k < n && (s.flags[k] & F.VIB);
+      if (v && k0 < 0) k0 = k;
+      if (!v && k0 >= 0) { sv("rect", { x: x(k0 * STEP), y: imuTop + 2, width: Math.max(1, x(k * STEP) - x(k0 * STEP)), height: imuH - 4, rx: 3, fill: css("--s4"), "fill-opacity": 0.25 }, svg); k0 = -1; }
+    }
+    sc.events.forEach((e) => {
+      const ex = x(Math.min(T, e[0])), cy = imuTop + imuH / 2;
+      if (e[2] === "KNOCK") sv("line", { x1: ex, x2: ex, y1: cy - 6, y2: cy + 6, stroke: ink2, "stroke-width": 1.5 }, svg);
+      else if (e[2] === "KNOCK_REJECTED") sv("line", { x1: ex, x2: ex, y1: cy - 3, y2: cy + 3, stroke: muted, "stroke-width": 1 }, svg);
+      else if (e[2] === "TAP_PATTERN") sv("path", { d: "M" + ex + " " + (cy - 7) + "l6 7l-6 7l-6 -7z", fill: css("--s4"), stroke: surface, "stroke-width": 2 }, svg);
+      else if (e[2] === "STRUCTURAL_SHIFT" || e[2] === "COLLAPSE") sv("path", { d: "M" + ex + " " + (cy - 7) + "l6.5 12h-13z", fill: alertC, stroke: surface, "stroke-width": 2 }, svg);
+    });
+
+    // x axis
+    const step = T <= 30 ? 5 : T <= 70 ? 10 : T <= 160 ? 20 : 30;
+    for (let t = 0; t <= T + 0.01; t += step) {
+      const tx = x(t);
+      sv("line", { x1: tx, x2: tx, y1: H - 22, y2: H - 18, stroke: axis, "stroke-width": 1 }, svg);
+      label(tx, H - 6, t + " s", { "text-anchor": t === 0 ? "start" : (t >= T - 0.01 ? "end" : "middle") });
+    }
+
+    // playhead + crosshair
+    const ph = sv("line", { y1: 14, y2: H - 22, stroke: ink, "stroke-width": 1.5 }, svg);
+    const knob = sv("circle", { r: 5, cy: mainTop - 2, fill: ink, stroke: surface, "stroke-width": 2 }, svg);
+    const cross = sv("line", { y1: 14, y2: H - 22, stroke: muted, "stroke-width": 1, visibility: "hidden" }, svg);
+    box.querySelectorAll("svg").forEach((o) => o.remove());
+    box.prepend(svg);
+    geo = { x, W, H, padL, padR, T, ph, knob, cross, svg };
+    movePlayhead();
+
+    const toT = (evt) => {
+      const r = svg.getBoundingClientRect();
+      const px = (evt.clientX - r.left) * (W / r.width);
+      return Math.max(0, Math.min(T, ((px - padL) / (W - padL - padR)) * T));
+    };
+    let dragging = false;
+    svg.addEventListener("pointerdown", (evt) => { dragging = true; svg.setPointerCapture(evt.pointerId); pause(); seek(toT(evt)); });
+    svg.addEventListener("pointerup", () => { dragging = false; });
+    svg.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); tip.hidden = true; });
+    svg.addEventListener("pointermove", (evt) => {
+      const t = toT(evt);
+      if (dragging) seek(t);
+      const k = idxAt(t);
+      const cx = x(k * STEP);
+      cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+      showTip(evt, k);
+    });
+  }
+
+  function showTip(evt, k) {
+    const s = sc.series;
+    tip.replaceChildren();
+    tip.append(el("div", "tt", fmt(k * STEP, 1) + " s · " + STATE_TEXT[s.st[k]] + ((s.flags[k] & F.ALERT) ? " · VICTIM ALERT" : "")));
+    const row = (color, value, name) => { const r = el("div", "row"); const i = el("i"); i.style.background = color; r.append(i, el("b", null, value), el("span", null, name)); tip.append(r); };
+    row(css("--ink"), String(s.lpi[k]), "LPI");
+    SERIES.forEach((x) => row(css(x.v), "+" + ((s.comp[k] & x.bit) ? x.pts : 0), x.name));
+    row(css("--s3"), fmt(s.ppm[k], 0), "CO₂ ppm");
+    row(css("--s1"), s.dist[k] >= 0 ? fmt(s.dist[k], 2) + " m" : "-", "radar target");
+    const r = box.getBoundingClientRect();
+    let left = evt.clientX - r.left + 14, top = evt.clientY - r.top + 14;
+    tip.hidden = false;
+    if (left + tip.offsetWidth > r.width) left = evt.clientX - r.left - tip.offsetWidth - 14;
+    if (top + tip.offsetHeight > r.height) top = Math.max(0, r.height - tip.offsetHeight);
+    tip.style.left = Math.max(0, left) + "px";
+    tip.style.top = top + "px";
+  }
+
+  function movePlayhead() {
+    if (!geo) return;
+    const px = geo.x(tNow);
+    geo.ph.setAttribute("x1", px); geo.ph.setAttribute("x2", px);
+    geo.knob.setAttribute("cx", px);
+  }
+  let rz = null;
+  new ResizeObserver(() => { clearTimeout(rz); rz = setTimeout(drawChart, 80); }).observe(box);
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawChart);
+  new MutationObserver(drawChart).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+  // ---------------------------------------------------------------- matrix + results
+  const MATRIX = [
+    ["Rescuers placing the tag", "The IMU feels the tag being handled. Scoring starts only 60 s after it comes to rest, and anything seen before arming needs fresh evidence afterwards.", "IMU + Fusion hold-off", ["T2", "X3"]],
+    ["People walking past", "Presence needs a target that stays in one place for 10 s. A target that moves more than 1.2 m or leaves within seconds is a passer-by, and a CO₂ rise near passers-by is put on hold.", "Radar tracking + Fusion", ["T3", "X2"]],
+    ["A rescuer standing still in front", "Looks like a victim to the radar, but the radar can give at most 55. A second, independent sensor is required for an alert.", "Fusion (no single sensor reaches 75)", ["X1", "T4"]],
+    ["Breath on the CO₂ sensor", "A jump of 60+ ppm between two readings (or 30+ ppm with a humidity jump) is a puff and blocks CO₂ for 2 minutes. A real rise must be sustained for 60 s and add 30 ppm.", "CO₂ detector", ["T6"]],
+    ["Machinery or a vibrating phone", "Continuous vibration is recognised: knocks are paused, and the radar is ignored during and just after it.", "IMU vibration + Fusion", ["T9", "X4"]],
+    ["Footsteps and handling", "Knocks must be sharp, high-frequency and quickly decaying with a human rhythm. Footsteps are soft, slow thumps.", "IMU knock tests", ["X5"]],
+    ["A sensor dropping out", "A radar silent for 2 s is declared faulty and its evidence dropped, so no stale points remain. It recovers on its own.", "Radar fault handling", ["T12"]],
+    ["Debris moving or falling", "Tilt and falls raise safety flags for the rescuers, never life signs. An active victim alert stays on through a fall.", "IMU safety + Fusion", ["T11", "X8"]]
+  ];
+  MATRIX.forEach(([src, how, layer, ids]) => {
+    const tr = el("tr");
+    tr.append(el("td", null, src), el("td", null, how), el("td", null, layer));
+    const td = el("td");
+    ids.forEach((id) => {
+      const b = el("button", "linkbtn", id);
+      b.type = "button";
+      b.title = (DATA.scenarios.find((s) => s.id === id) || {}).title || id;
+      b.addEventListener("click", () => { load(id, false); $("h-player").scrollIntoView({ behavior: "smooth", block: "start" }); });
+      td.append(b);
+    });
+    tr.append(td);
+    $("matrix").append(tr);
+  });
+
+  function keyEvidence(s) {
+    const m = s.summary, out = [];
+    if (m.presences) out.push(m.presences + " presence" + (m.presences > 1 ? "s" : ""));
+    if (m.breathings) out.push("breathing found");
+    if (m.radarRejects) out.push(m.radarRejects + " radar rejection" + (m.radarRejects > 1 ? "s" : ""));
+    if (m.co2Rises) out.push("CO₂ rise " + (m.co2Counted ? "counted" : "not counted"));
+    if (m.puffs) out.push(m.puffs + " puff rejected");
+    if (m.co2OnHold) out.push("CO₂ put on hold");
+    if (m.patterns) out.push(m.patterns + " tap pattern" + (m.patterns > 1 ? "s" : ""));
+    if (m.vibrations) out.push("vibration detected");
+    if (m.shifts) out.push("structural shift");
+    if (m.collapses) out.push("collapse detected");
+    if (m.holdOffs) out.push(m.holdOffs + " hold-off" + (m.holdOffs > 1 ? "s" : ""));
+    if (m.settlings) out.push("settling");
+    if (m.radarFaults) out.push("radar fault + recovery");
+    return out.join(", ") || "nothing detected";
+  }
+  let pass = 0, alerts = 0;
+  DATA.scenarios.forEach((s) => {
+    if (s.result === "PASS") pass++;
+    if (s.summary.alerts) alerts++;
+    const tr = el("tr", "rowlink");
+    tr.tabIndex = 0;
+    tr.append(el("td", "num", s.id), el("td", null, s.title), el("td", null, s.expect), el("td", "num", String(s.summary.maxLpi)));
+    const a = el("td");
+    a.append(el("span", "pill " + (s.summary.alerts ? "alert" : "none"), s.summary.alerts ? "Yes, at " + fmt(s.summary.firstAlertS, 0) + " s" : "No"));
+    tr.append(a, el("td", null, keyEvidence(s)));
+    const r = el("td");
+    r.append(el("span", "pill " + (s.result === "PASS" ? "ok" : "alert"), s.result === "PASS" ? "As expected" : "Not as expected"));
+    tr.append(r);
+    const go = () => { load(s.id, false); $("h-player").scrollIntoView({ behavior: "smooth", block: "start" }); };
+    tr.addEventListener("click", go);
+    tr.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    $("results").append(tr);
+  });
+  const falseAlerts = DATA.scenarios.filter((s) => s.group === "false" && s.summary.alerts).length;
+  $("results-sum").textContent = pass + " of " + DATA.scenarios.length + " scenarios behaved as expected. A victim alert was raised in " + alerts +
+    " of them" + (falseAlerts ? ", including " + falseAlerts + " false-alarm case(s)." : ", all with a victim present; none of the false-alarm cases raised one.");
+
+  // ---------------------------------------------------------------- start
+  const start = (location.hash || "").replace("#", "");
+  load(DATA.scenarios.some((s) => s.id === start) ? start : "T10", false);
+})();
+</script>
